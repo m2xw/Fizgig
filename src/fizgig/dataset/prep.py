@@ -6,7 +6,7 @@ training bucket grid, so a prepped image is exactly what trains (see resize_imag
 'originals' subfolder unless the user chose to replace them.
 
 The Look Filter scores every face against 3 baselines (the mean similarity - one photo would bake its own angle and
-light into every score) with the face embedder Image Prep's face settings pick (ArcFace for people, DINOv2 for furry /
+light into every score) with the face embedder Image Prep's face settings pick (AdaFace for people, DINOv2 for furry /
 anime faces: face_utils), and saves <folder>/fizgig_look_scores.json, which training's "Warm up look outliers" reads:
 keep its format.
 """
@@ -19,11 +19,28 @@ import shutil
 from PIL import Image
 from fizgig.utils.upright import open_upright, upright_size
 
-IMAGE_EXTENSIONS = {'.jpg', '.jpeg', '.png', '.gif', '.bmp', '.webp', '.tiff', '.tif'}
+from fizgig.dataset.masks import is_mask_file
+
+IMAGE_EXTENSIONS = {'.jpg', '.jpeg', '.png', '.gif', '.bmp', '.webp', '.tiff', '.tif', '.avif'}
 LOOK_EXTS = ('.png', '.jpg', '.jpeg', '.webp', '.bmp')
-MODES = ("Auto Prep (Face Crops)", "Resize Only", "Face Crop Only")
+MODES = ("Auto Prep (Face Crops)", "Resize Only", "Face Crop Only", "Detail Crops (Style)")
+FACE_MODES = ("Auto Prep (Face Crops)", "Face Crop Only")
 MEGAPIXELS = ["0.25", "0.37", "0.5", "0.75", "1.0", "1.5", "2.0", "2.4", "3.0", "4.2"]
 FACE_TARGETS = ["Largest Face", "Largest Male Face", "Largest Female Face"]
+# a face narrower than this in the photo gets no close-up (Peter, 15 Nov 2026): a smaller face has too little real
+# detail to be worth cropping, and every such crop is one more picture to cull by hand
+MIN_FACE_PX = 400
+
+
+def face_px(face):
+    """The detected face's width in the photo's own pixels."""
+    x1, _y1, x2, _y2 = face.bbox
+    return int(round(x2 - x1))
+
+
+def crop_sizes(prep_mp):
+    """Detail crops' sizes for Image Prep: every Target megapixels from the smallest up to the one picked."""
+    return [float(m) for m in MEGAPIXELS if float(m) <= float(prep_mp) + 1e-9]
 
 
 def bucket_step():
@@ -79,7 +96,8 @@ def face_mode_of(label):
 def image_files(folder):
     """The folder's images (top level), sorted."""
     return [os.path.join(folder, f) for f in sorted(os.listdir(folder))
-            if os.path.isfile(os.path.join(folder, f)) and os.path.splitext(f)[1].lower() in IMAGE_EXTENSIONS]
+            if os.path.isfile(os.path.join(folder, f)) and os.path.splitext(f)[1].lower() in IMAGE_EXTENSIONS
+            and not is_mask_file(f)]
 
 
 def load_image(path):
@@ -87,6 +105,11 @@ def load_image(path):
     if img.mode in ('RGBA', 'LA') or (img.mode == 'P' and 'transparency' in img.info):
         return img.convert('RGBA')
     return img.convert('RGB')
+
+
+def _rotated(path):
+    from fizgig.dataset.masks import exif_rotated
+    return exif_rotated(path)
 
 
 def atomic_png_save(img, output_path):
@@ -108,7 +131,8 @@ def source_stats(folder, max_sample=40):
     """(image count, median area, median size) of the folder's top-level images, from headers only (cheap)."""
     exts = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"}
     try:
-        files = [os.path.join(folder, f) for f in os.listdir(folder) if os.path.splitext(f)[1].lower() in exts]
+        files = [os.path.join(folder, f) for f in os.listdir(folder) if os.path.splitext(f)[1].lower() in exts
+                 and not is_mask_file(f)]
     except OSError:
         return 0, None, None
     sizes = []
@@ -125,7 +149,7 @@ def source_stats(folder, max_sample=40):
     return len(files), med[0] * med[1], med
 
 
-def summary(folder, mode, replace, prep_mp, train_mp=None):
+def summary(folder, mode, replace, prep_mp, train_mp=None, crops_only=False, min_face=MIN_FACE_PX):
     """The 'What will happen' card: {lines, warn (prep below training's megapixels), count}."""
     area = target_area(prep_mp)
     n, median_area, median_size = source_stats(folder)
@@ -137,18 +161,37 @@ def summary(folder, mode, replace, prep_mp, train_mp=None):
     count = f"your {n} images" if n else "your images"
     sized = f"resized to about {prep_mp:g} MP{example} and saved as PNG"
     if mode == "Auto Prep (Face Crops)":
-        what = f"{count} → {sized}, plus one face close-up each{f' (≈{n * 2} files)' if n else ''}"
+        what = (f"{count} → {sized}, plus a face close-up from each photo whose face is at least {min_face} px wide"
+                f"{f' (up to {n * 2} files)' if n else ''}")
     elif mode == "Face Crop Only":
-        what = f"{count} → replaced by just the cropped face from each photo, saved as PNG"
+        what = (f"{count} → replaced by just the cropped face from each photo, saved as PNG (a photo whose face is "
+                f"under {min_face} px wide stays whole)")
+    elif mode == "Detail Crops (Style)":
+        from fizgig.dataset.detail_crops import DIR, side
+        s = side(prep_mp)
+        from fizgig.dataset.detail_crops import MASTERS, pictures
+        n = len(pictures(folder))
+        sizes = ", ".join(f"{m:g}" for m in crop_sizes(prep_mp))
+        lines = [f"Each of your {n or ''} pictures gets a crop at its own scale (from its full-size original when "
+                 f"there is one) at every size up to {prep_mp:g} MP ({sizes} MP), in {DIR}. "
+                 + (f"Then the pictures, with their captions and masks, move into {MASTERS}, which never trains: "
+                    f"this folder trains its crops only, at the size each run trains at." if crops_only else
+                    f"Your pictures stay as they are, and this folder trains its crops too, at the size each run "
+                    f"trains at.") + " A size not made here is made at Start."]
+        if median_size and min(median_size) < s:
+            lines.append(f"⚠ Your typical picture (about {median_size[0] * median_size[1] / 1e6:.2g} MP) is too small for "
+                         f"a {prep_mp:g} MP crop: those train whole, with no crop. Detail crops work from pictures "
+                         f"bigger than training size.")
+        return {"lines": [" ".join(lines[0].split())] + lines[1:], "warn": "", "count": n}
     else:
         what = f"{count} → {sized}"
     originals = ("Your original files are replaced ⚠ there is no undo." if replace else
                  "Your originals are moved to the 'originals' subfolder — nothing is deleted.")
     lines = [f"{what}. Everything lands in your training folder. {originals}"]
-    if mode != "Resize Only" and median_area is not None and median_area <= area:
+    if mode in FACE_MODES and median_area is not None and median_area <= area:
         lines.append(f"⚠ Your images are already at or below {prep_mp:g} MP — face close-ups cut from them will be "
                      f"soft. If you have higher-res versions, prep from those instead.")
-    if mode != "Resize Only":
+    if mode in FACE_MODES:
         lines.append("Next: eyeball the face close-ups on the Captions tab and Remove any blurry ones before "
                      "captioning.")
     warn = ""
@@ -224,6 +267,42 @@ class Prep:
             os.makedirs(d, exist_ok=True)
             shutil.move(filepath, os.path.join(d, os.path.basename(filepath)))
 
+    def keep_mask(self, filepath, output_path, folder, replace, crop=None):
+        """Masked training: a picture's mask (photo-masklabel.png) follows it. A cropped picture's mask gets the same
+        crop (crop: the mask -> its cropped version) and the output's name, its original going to originals/ with the
+        picture (unless replacing); otherwise it only takes the output's name if that changed. Called after the
+        picture is saved and its original handled."""
+        from fizgig.dataset.masks import MASK_SUFFIX, mask_for, read_mask
+        m = mask_for(filepath)
+        if not m:
+            return
+        out_mask = os.path.join(os.path.dirname(output_path),
+                                os.path.splitext(os.path.basename(output_path))[0] + MASK_SUFFIX + ".png")
+        if crop is None:
+            if os.path.normcase(m) != os.path.normcase(out_mask) and not os.path.exists(out_mask):
+                os.replace(m, out_mask)                  # photo.jpg -> photo_2.png: its mask takes the new name
+            return
+        cropped = crop(read_mask(m))
+        if not replace:
+            d = self._originals_for(folder)
+            os.makedirs(d, exist_ok=True)
+            shutil.copy2(m, os.path.join(d, os.path.basename(m)))
+        if os.path.normcase(m) != os.path.normcase(out_mask):
+            os.remove(m)
+        atomic_png_save(cropped, out_mask)
+        self.log(f"  its mask: cropped the same way -> {os.path.basename(out_mask)}\n")
+
+    def crop_mask_for(self, filepath, size, face, padding, crop_path):
+        """Masked training: a face close-up made from a picture with a mask gets that mask, cropped the same way."""
+        from fizgig.dataset.masks import MASK_SUFFIX, mask_for, read_mask
+        from fizgig.face_utils import crop_to_face
+        m = mask_for(filepath)
+        if not m:
+            return
+        mk = read_mask(m)
+        mk = crop_to_face(mk.resize(size) if mk.size != size else mk, face, padding)
+        atomic_png_save(mk, os.path.splitext(crop_path)[0] + MASK_SUFFIX + ".png")
+
     # ---- faces ----
     def select_face(self, faces, face_mode):
         """(FaceInfo or None, note) by the face target."""
@@ -252,13 +331,46 @@ class Prep:
         return best + 1
 
     # ---- the three modes ----
-    def run(self, mode, folder, prep_mp, face_label="Largest Face", face_padding=20.0, replace=False):
+    def run(self, mode, folder, prep_mp, face_label="Largest Face", face_padding=20.0, replace=False,
+            crops_only=False, min_face=MIN_FACE_PX):
         self._originals = {}
+        self.min_face = max(0, int(min_face or 0))
         area = target_area(prep_mp)
         face_mode = face_mode_of(face_label)
-        if self.detector is not None and mode != "Resize Only" and getattr(self.detector, "backend_name",
+        if self.detector is not None and mode in FACE_MODES and getattr(self.detector, "backend_name",
                                                                              "insightface") != "insightface":
             self.log(f"Face finder: {self.detector.describe()}\n")      # only when it isn't the usual one
+        if mode == "Detail Crops (Style)":           # the folder switched to detail crops, and this size's made now
+            from fizgig.dataset import detail_crops
+            if not detail_crops.pictures(folder):    # clips (or nothing): nothing to cut, and nothing switched on
+                from fizgig.utils.video_in import VIDEO_EXT
+                try:
+                    clips = sum(1 for n in os.listdir(folder) if os.path.splitext(n)[1].lower() in VIDEO_EXT)
+                except OSError:
+                    clips = 0
+                self.log("Detail crops cuts still pictures, and this folder has none"
+                         + (f" ({clips} clip{'' if clips == 1 else 's'}). Clips train whole on a video model "
+                            "(MiniMax H3): there's nothing to crop." if clips else ".") + "\n")
+                return
+            detail_crops.switch(folder, True)
+            self.log(f"Mode: Detail crops (for a style)\n\nThis folder now trains detail crops too, at the size each "
+                     f"run trains at. Making them at every size up to {prep_mp:g} MP:\n")
+            for mp in crop_sizes(prep_mp):           # every size up to the one picked
+                detail_crops.make(folder, mp, log=lambda t: self.log(t + "\n"))
+            moved = detail_crops.archive(folder, crops_only, log=lambda t: self.log(t + "\n"))
+            if moved:                               # Train on the crops only: the pictures kept in detail_masters/
+                self.log((f"\nTraining on the crops only: {moved} file(s) moved into "
+                          f"{os.path.join(folder, detail_crops.MASTERS)} (kept, never trained)." if crops_only else
+                          f"\nThe pictures train again: {moved} file(s) moved back from "
+                          f"{detail_crops.MASTERS}.") + "\n")
+            n = detail_crops.share_captions(folder)
+            todo = sum(1 for _l, d in detail_crops.sizes(folder) for c in detail_crops.uncaptioned(d))
+            self.log(f"\nThe crops are in {os.path.join(folder, detail_crops.DIR)}, one folder per size"
+                     + (f"; {n} caption(s) copied from another size" if n else "")
+                     + (f"; {todo} have no caption yet - caption them on the Captions tab (Show: detail crops; the "
+                        "largest size is captioned and copied to the others), or Start captions them" if todo else "")
+                     + ".\n")
+            return
         if mode == "Auto Prep (Face Crops)":
             self.auto_prep(folder, folder, area, face_mode, face_padding, replace)
         elif mode == "Face Crop Only":
@@ -278,7 +390,7 @@ class Prep:
                 img, resized = resize_image(img, area)
                 w, h = img.size
                 output_path = os.path.join(output, os.path.splitext(filename)[0] + ".png")
-                if filepath == output_path and ext == '.png' and not resized:
+                if filepath == output_path and ext == '.png' and not resized and not _rotated(filepath):
                     self.log(f"Skipped (no changes): {filename}\n")
                     skipped += 1
                     img.close()
@@ -291,6 +403,7 @@ class Prep:
                 converted += 1
                 img.close()
                 self.handle_original(filepath, output_path, output, replace)
+                self.keep_mask(filepath, output_path, output, replace)
             except Exception as e:
                 self.log(f"Error ({filename}): {e}\n")
                 errors += 1
@@ -299,22 +412,29 @@ class Prep:
     def face_crop_only(self, source, output, area, face_mode, face_padding, replace):
         from fizgig.face_utils import crop_to_face
         self.log(f"Mode: Face Crop Only ({face_mode}, padding {face_padding}%)\n\n")
-        converted = skipped = errors = face_crops = no_face = 0
+        converted = skipped = errors = face_crops = no_face = small = 0
         for filepath in image_files(source):
             filename = os.path.basename(filepath)
             ext = os.path.splitext(filename)[1].lower()
             try:
                 img = load_image(filepath)
                 original = img.size
-                cropped, crop_info = False, ""
+                cropped, crop_info, crop_mask = False, "", None
                 try:
                     faces = self.detector.detect_from_pil(img)
                     if faces:
                         sel, note = self.select_face(faces, face_mode)
                         if note:
                             self.log(note)
-                        if sel:
+                        if sel and face_px(sel) < self.min_face:
+                            self.log(f"  Face too small for a close-up in {filename} ({face_px(sel)} px wide, "
+                                     f"needs {self.min_face}): kept whole\n")
+                            small += 1
+                        elif sel:
                             img = crop_to_face(img, sel, face_padding)
+                            # the same box on the mask, at the picture's own size
+                            crop_mask = (lambda mk, sel=sel, size=original:
+                                         crop_to_face(mk.resize(size) if mk.size != size else mk, sel, face_padding))
                             cropped = True
                             face_crops += 1
                             crop_info = f" [face: {sel.gender}]"
@@ -326,7 +446,8 @@ class Prep:
                 img, resized = resize_image(img, area)
                 w, h = img.size
                 output_path = os.path.join(output, os.path.splitext(filename)[0] + ".png")
-                if filepath == output_path and ext == '.png' and not resized and not cropped:
+                if filepath == output_path and ext == '.png' and not resized and not cropped \
+                        and not _rotated(filepath):
                     self.log(f"Skipped (no changes): {filename}\n")
                     skipped += 1
                     img.close()
@@ -339,11 +460,12 @@ class Prep:
                 converted += 1
                 img.close()
                 self.handle_original(filepath, output_path, output, replace)
+                self.keep_mask(filepath, output_path, output, replace, crop_mask)
             except Exception as e:
                 self.log(f"Error ({filename}): {e}\n")
                 errors += 1
         self.log(f"\n--- Summary ---\nConverted: {converted} | Skipped: {skipped} | Errors: {errors}\n")
-        self.log(f"Face crops: {face_crops} | No face: {no_face}\n")
+        self.log(f"Face crops: {face_crops} | No face: {no_face} | Face too small (kept whole): {small}\n")
 
     def auto_prep(self, source, output, area, face_mode, face_padding, replace):
         """Resize the originals AND cut a face close-up from each HIGH-RES original (before it is overwritten or
@@ -352,7 +474,7 @@ class Prep:
         self.log("Mode: Auto Prep (Face Crops)\n")
         self.log(f"Face target: {face_mode}, padding: {face_padding}%\n")
         self.log(f"Output: {output}\n\n")
-        converted = skipped = errors = crops_made = no_face = 0
+        converted = skipped = errors = crops_made = no_face = small = 0
         crop_index = self.next_facecrop_index(output)
         for filepath in image_files(source):
             filename = os.path.basename(filepath)
@@ -371,11 +493,17 @@ class Prep:
                         sel, note = self.select_face(faces, face_mode)
                         if note:
                             self.log(note)
-                        if sel:
+                        if sel and face_px(sel) < self.min_face:
+                            self.log(f"Face too small for a close-up: {filename} ({face_px(sel)} px wide, "
+                                     f"needs {self.min_face})\n")
+                            small += 1
+                        elif sel:
                             crop = crop_to_face(original_img, sel, face_padding)
                             crop, _ = resize_image(crop, area)
                             crop_name = f"FaceCrop_{crop_index:03d}.png"
                             crop.save(os.path.join(output, crop_name), "PNG")
+                            self.crop_mask_for(filepath, original_img.size, sel, face_padding,
+                                               os.path.join(output, crop_name))
                             cw, ch = crop.size
                             self.log(f"Face crop: {crop_name} ({cw}x{ch}) from {filename} "
                                      f"({original[0]}x{original[1]}) [{sel.gender}]\n")
@@ -392,7 +520,7 @@ class Prep:
                 img, resized = resize_image(original_img, area)
                 w, h = img.size
                 output_path = os.path.join(output, base + ".png")
-                if filepath == output_path and ext == '.png' and not resized:
+                if filepath == output_path and ext == '.png' and not resized and not _rotated(filepath):
                     self.log(f"OK (no changes): {filename}\n")
                     skipped += 1
                     img.close()
@@ -405,24 +533,25 @@ class Prep:
                 converted += 1
                 img.close()
                 self.handle_original(filepath, output_path, output, replace)
+                self.keep_mask(filepath, output_path, output, replace)
             except Exception as e:
                 self.log(f"Error ({filename}): {e}\n")
                 errors += 1
         self.log("\n--- Summary ---\n")
         self.log(f"Originals converted: {converted} | Skipped: {skipped} | Errors: {errors}\n")
-        self.log(f"Face crops created: {crops_made} | No face: {no_face}\n")
+        self.log(f"Face crops created: {crops_made} | No face: {no_face} | Face too small: {small}\n")
         self.log(f"Total files in output: {len(image_files(output))}\n")
 
 
 # ---- Look Consistency Filter ---------------------------------------------------------------------------------
-ARCFACE = {"match": 0.45, "borderline": 0.30, "floor": 0.25}     # face_utils.IDENTITY_THRESHOLDS["arcface"]
+ADAFACE = {"match": 0.42, "borderline": 0.36, "floor": 0.30}     # face_utils.IDENTITY_THRESHOLDS["adaface"]
 
 
 def verdict(sim, thresholds=None):
     """(label, colour, blurb) for a similarity under the embedder's thresholds (face_utils.IDENTITY_THRESHOLDS; the
-    default is ArcFace's - the same person across varied photos usually lands 0.30-0.70, a different person rarely
-    clears 0.25). Scores from different embedders are on different scales."""
-    t = thresholds or ARCFACE
+    default is AdaFace's - the same person across varied photos usually lands 0.45-0.70, a different person rarely
+    clears 0.30). Scores from different embedders are on different scales."""
+    t = thresholds or ADAFACE
     if sim is None:
         return ("no face", "#7F8C8D", "No face detected — can't be scored. Back shots are fine; judge by eye.")
     if sim >= t["match"]:
@@ -433,13 +562,15 @@ def verdict(sim, thresholds=None):
 
 
 def look_files(folder):
-    """The folder's images to score, normpath'd (baselines are compared by path)."""
+    """The folder's images to score, normpath'd (baselines are compared by path) - not the masks beside them
+    (photo-masklabel.png, #247)."""
     return sorted(os.path.normpath(os.path.join(folder, f)) for f in os.listdir(folder)
-                  if os.path.isfile(os.path.join(folder, f)) and os.path.splitext(f)[1].lower() in LOOK_EXTS)
+                  if os.path.isfile(os.path.join(folder, f)) and os.path.splitext(f)[1].lower() in LOOK_EXTS
+                  and not is_mask_file(f))
 
 
-def cutoff(scores, floor=0.25):
-    """The auto-suggest fence: median - 1.5 x IQR of the scored faces, floored at the embedder's floor (ArcFace 0.25);
+def cutoff(scores, floor=0.30):
+    """The auto-suggest fence: median - 1.5 x IQR of the scored faces, floored at the embedder's floor (AdaFace 0.30);
     None under 4 faces. (median, cutoff)."""
     ss = sorted(s for s in scores.values() if s is not None)
     if len(ss) < 4:
@@ -449,7 +580,7 @@ def cutoff(scores, floor=0.25):
     return med, max(med - 1.5 * (q3 - q1), floor)
 
 
-def suggest(scores, baselines, floor=0.25):
+def suggest(scores, baselines, floor=0.30):
     """The drifters auto-suggest marks: below the fence; never a baseline, never a no-face."""
     _, cut = cutoff(scores, floor)
     if cut is None:
@@ -478,8 +609,8 @@ def score(files, baselines, embed, progress=None):
 def save_scores(folder, baselines, scores, embedder=None):
     """<folder>/fizgig_look_scores.json for training's "Warm up look outliers": baselines, the auto-suggest cutoff,
     each image's score by file stem, and the embedder that made them (face_utils.FaceEmbedder: its cache_id and
-    label - a file without one is ArcFace). Keep the format."""
-    floor = embedder.thresholds["floor"] if embedder is not None else ARCFACE["floor"]
+    label - a file without one was ArcFace's). Keep the format."""
+    floor = embedder.thresholds["floor"] if embedder is not None else ADAFACE["floor"]
     payload = {"baselines": [os.path.basename(b) for b in baselines], "cutoff": cutoff(scores, floor)[1],
                "scores": {os.path.splitext(os.path.basename(p))[0]: s for p, s in scores.items()}}
     if embedder is not None:
@@ -488,10 +619,11 @@ def save_scores(folder, baselines, scores, embedder=None):
         json.dump(payload, f, indent=2)
 
 
-def move_out(folder, paths, caption_exts=(".txt",)):
-    """Move the images (and their captions) to <folder>/excluded_by_look/ - never deletes. (moved paths, errors).
+def move_out(folder, paths, caption_exts=(".txt",), dest_name="excluded_by_look"):
+    """Move the images (and their captions and masks) to <folder>/<dest_name>/ (the Look Filter's excluded_by_look,
+    the duplicate finder's excluded_duplicates) - never deletes. (moved paths, errors).
     A failed move that left a copy behind removes the copy, so the image isn't in and out of the dataset."""
-    dest = os.path.join(folder, "excluded_by_look")
+    dest = os.path.join(folder, dest_name)
     os.makedirs(dest, exist_ok=True)
     moved, errors = [], []
     for p in paths:
@@ -511,6 +643,10 @@ def move_out(folder, paths, caption_exts=(".txt",)):
                 cap = os.path.splitext(p)[0] + cext
                 if os.path.exists(cap):
                     shutil.move(cap, os.path.splitext(target)[0] + cext)
+            from fizgig.dataset.masks import MASK_SUFFIX, mask_for
+            mk = mask_for(p)                             # its mask goes with it
+            if mk:
+                shutil.move(mk, os.path.splitext(target)[0] + MASK_SUFFIX + os.path.splitext(mk)[1])
             moved.append(p)
         except Exception as e:
             try:

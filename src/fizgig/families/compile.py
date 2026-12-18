@@ -30,6 +30,28 @@ class CheckpointedBlock(torch.nn.Module):
         return self.block(*args)
 
 
+def _seq_dynamic(_module, args):
+    """A compiled block's forward pre-hook (runs eagerly, before the compiled graph): the sequence length of its
+    [B, L, D] input varies, so compile for any length from the start. Dynamo's own automatic dynamic shapes only learn
+    this after a recompile, and a run that alternates passes (DOP: with and without gradients, with and without the
+    LoRA, a trigger-free caption's length) kept it from ever settling - measured on MOSS with 25 picture sizes: 81
+    recompiles in the first 26 steps with DOP, 5 in a whole run without."""
+    x = args[0] if args else None
+    if not (torch.is_tensor(x) and x.dim() == 3):
+        return
+    n = x.shape[1]
+    # every input axis that carries the same length (the RoPE table, a key mask): one left static pins x's too
+    for t in args:
+        if torch.is_tensor(t):
+            for d in range(1, t.dim()):
+                if t.shape[d] == n:
+                    torch._dynamo.maybe_mark_dynamic(t, d)
+        else:
+            m = getattr(t, "attention_mask", None)
+            if torch.is_tensor(m) and m.dim() >= 2 and m.shape[-1] == n:
+                torch._dynamo.maybe_mark_dynamic(m, m.dim() - 1)
+
+
 def find_host_compiler() -> bool:
     """Make sure a host C/C++ compiler exists before torch.compile runs; never crash the run.
 
@@ -136,12 +158,12 @@ def _compile_works() -> bool:
     return _COMPILE_WORKS
 
 
-def ready_to_compile(blocks_to_swap: int = 0, fp8_scaled: bool = False) -> bool:
-    """The machine and the run can torch.compile (no block swap, Triton matching torch, a host C compiler, fp8 only on
-    SM 8.9+), with Fizgig's compile settings applied. False = say why in the log and run eager. A driver that compiles
-    its own way (FamilyDriver.compile_blocks overridden, e.g. SDXL's blocks spread over several lists) calls this
-    first."""
-    if blocks_to_swap > 0:
+def ready_to_compile(blocks_to_swap: int = 0, fp8_scaled: bool = False, allow_stream_swap: bool = False) -> bool:
+    """The machine and the run can torch.compile (no classic block swap, Triton matching torch, a host C compiler,
+    fp8 only on SM 8.9+), with Fizgig's compile settings applied. False = say why in the log and run eager. A driver
+    that compiles its own way (FamilyDriver.compile_blocks overridden, e.g. SDXL's blocks spread over several lists)
+    calls this first."""
+    if blocks_to_swap > 0 and not allow_stream_swap:
         logger.warning("[compile] ignored — block swap moves weights between devices every step, "
                        "which invalidates compiled graphs. Quantise instead of swapping if you "
                        "want both.")
@@ -207,7 +229,7 @@ def ready_to_compile(blocks_to_swap: int = 0, fp8_scaled: bool = False) -> bool:
 
 
 def compile_blocks(dit, blocks, blocks_to_swap: int = 0, fp8_scaled: bool = False,
-                   boundary: str = "inside", fullgraph: bool = True) -> None:
+                   boundary: str = "inside", fullgraph: bool = True, allow_stream_swap: bool = False) -> None:
     """Compile each block of `blocks` (the driver's ModuleList, replaced in place). The DiT's forward must call a
     block that has `_handles_checkpointing` directly, without checkpointing it again.
 
@@ -229,8 +251,11 @@ def compile_blocks(dit, blocks, blocks_to_swap: int = 0, fp8_scaled: bool = Fals
     resulting ValueError escapes dynamo's suppress_errors and kills the run before step one
     (#97, RTX 3090).
     """
-    if not ready_to_compile(blocks_to_swap, fp8_scaled):
+    if not ready_to_compile(blocks_to_swap, fp8_scaled, allow_stream_swap=allow_stream_swap):
         return
+    if blocks_to_swap > 0 and allow_stream_swap and boundary != "outside":
+        boundary = "outside"
+        logger.info("[compile] stream block swap active: compiling with checkpoint OUTSIDE the compiled region")
     # fullgraph=True refuses to compile around a graph break instead of quietly degrading. The
     # known break (attn_params.seqlens[0].item(), a device sync in the trim check) was fixed
     # earlier, so this should now hold — and if it does not, it says so instead of hiding.
@@ -240,10 +265,15 @@ def compile_blocks(dit, blocks, blocks_to_swap: int = 0, fp8_scaled: bool = Fals
     # checkpointing the forward runs twice per step, so the boundary is worth 1.19x on a real block
     # (8.817 -> 7.428 ms/block-step).
     checkpointing = bool(getattr(dit, "gradient_checkpointing", False))
+    # partial checkpointing (a big card's plan, quant.plan_partial_checkpointing): the last `gc_off_blocks` blocks run
+    # without it, the rest keep it
+    last_ck = len(blocks) - int(getattr(dit, "gc_off_blocks", 0) or 0)
     n = 0
     if boundary == "outside":
         for i, block in enumerate(blocks):
-            blocks[i] = CheckpointedBlock(torch.compile(block, fullgraph=fullgraph), checkpointing)
+            compiled = torch.compile(block, fullgraph=fullgraph)
+            compiled.register_forward_pre_hook(_seq_dynamic)
+            blocks[i] = CheckpointedBlock(compiled, checkpointing and i < last_ck)
             n += 1
         logger.info("[compile] %d blocks compiled (checkpoint OUTSIDE the "
                     "compiled region — recompute reruns the compiled graph, so activation "
@@ -251,7 +281,8 @@ def compile_blocks(dit, blocks, blocks_to_swap: int = 0, fp8_scaled: bool = Fals
                     "step of each new shape pauses to compile", n)
         return
     for i, block in enumerate(blocks):
-        blocks[i] = torch.compile(CheckpointedBlock(block, checkpointing), fullgraph=fullgraph)
+        blocks[i] = torch.compile(CheckpointedBlock(block, checkpointing and i < last_ck), fullgraph=fullgraph)
+        blocks[i].register_forward_pre_hook(_seq_dynamic)
         n += 1
     logger.info("[compile] %d blocks compiled (checkpoint inside the graph, "
                 "cache_size_limit=8192) — the first step of each new shape pauses to compile", n)

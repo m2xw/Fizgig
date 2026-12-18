@@ -19,6 +19,7 @@ import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint as torch_checkpoint
 
 from fizgig.modules import int8_attention as _i8a
+from fizgig.training import attn_probe
 
 
 
@@ -253,6 +254,8 @@ class Attention(nn.Module):
         if q.dtype != v.dtype:
             q, k = q.to(v.dtype), k.to(v.dtype)
         qt, kt, vt = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
+        if attn_probe._ACTIVE is not None and context is not None:   # training maps: the trigger word's attention
+            attn_probe.see(qt, kt)
         out = _i8a.attend(qt, kt, vt)                # workbench renders: comfy-kitchen's INT8 kernel
         if out is None:
             out = F.scaled_dot_product_attention(qt, kt, vt)
@@ -1078,8 +1081,14 @@ class Anima(nn.Module):
         source_attention_mask: Optional[torch.Tensor] = None,
         t5_input_ids: Optional[torch.Tensor] = None,
         t5_attn_mask: Optional[torch.Tensor] = None,
+        token_keep: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """
+        token_keep (training, one still; Background kept, fizgig/families/thinning.py): a LongTensor of the picture's
+        patch-token indices (row-major over the patch grid) to run. The others are left out of the sequence, each kept
+        token with its own position, and the result is the kept tokens' rows (len(token_keep), p * p * C) in
+        unpatchify's layout.
+
         Args:
             x_B_C_T_H_W: (B, C, T, H, W) noisy latents
             timesteps_B_T: (B,) or (B, T) timesteps
@@ -1107,6 +1116,16 @@ class Anima(nn.Module):
             padding_mask=padding_mask,
         )
 
+        if token_keep is not None:               # the kept tokens as a 1 x 1 x k grid: the blocks flatten it anyway
+            if x_B_T_H_W_D.shape[0] != 1 or x_B_T_H_W_D.shape[1] != 1 or rope_emb_L_1_1_D is None:
+                raise ValueError("token_keep is for one still on a rotary-position model")
+            keep = token_keep.to(x_B_T_H_W_D.device)
+            x_B_T_H_W_D = x_B_T_H_W_D.flatten(1, 3)[:, keep][:, None, None]
+            rope_emb_L_1_1_D = rope_emb_L_1_1_D[keep]
+            if extra_pos_emb is not None:
+                extra_pos_emb = extra_pos_emb.flatten(1, 3)[:, keep][:, None, None]
+        _n = x_B_T_H_W_D.shape[1] * x_B_T_H_W_D.shape[2] * x_B_T_H_W_D.shape[3]
+        attn_probe.layout((0, _n), 0, _n, kv_total=-1)       # the picture's tokens read the text (any length)
         if timesteps_B_T.ndim == 1:
             timesteps_B_T = timesteps_B_T.unsqueeze(1)
         t_embedding_B_T_D, adaln_lora_B_T_3D = self.t_embedder(timesteps_B_T)
@@ -1129,6 +1148,8 @@ class Anima(nn.Module):
 
 
         x_B_T_H_W_O = self.final_layer(x_B_T_H_W_D, t_embedding_B_T_D, adaln_lora_B_T_3D=adaln_lora_B_T_3D, use_fp32=use_fp32)
+        if token_keep is not None:
+            return x_B_T_H_W_O[0, 0, 0]
         x_B_C_Tt_Hp_Wp = self.unpatchify(x_B_T_H_W_O)
         return x_B_C_Tt_Hp_Wp
 

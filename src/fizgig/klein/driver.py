@@ -19,7 +19,7 @@ import torch
 import torch.nn.functional as F
 from einops import rearrange
 
-from fizgig.families.driver import Block, BlockGroup, FamilyDriver
+from fizgig.families.driver import Block, BlockGroup, FamilyDriver, picture_losses, prior_base, weighted_loss, with_prior
 
 DTYPE = torch.bfloat16
 _DOUBLE_MODULES = ("img_attn.qkv", "img_attn.proj", "img_mlp.0", "img_mlp.2",
@@ -173,9 +173,11 @@ class KleinDriver(FamilyDriver):
         tok, ids = pack_control_latent([r.to(device) for r in refs])
         return tok.to(device=device, dtype=torch.float32), ids.to(device)
 
-    def _forward(self, dit, noisy, t, cond, refs=None):
+    def _forward(self, dit, noisy, t, cond, refs=None, keep=None):
         """The old call_dit: pack, float32 inputs, guidance 1, timesteps (t * 1000 + 1) / 1000, bf16 autocast,
-        image tokens back to (B, C, h, w)."""
+        image tokens back to (B, C, h, w). keep (Background kept, one picture, no references): the image-token
+        indices to run - the others are left out, each kept token with its own position id - and the result is those
+        tokens' rows, (1, len(keep), C)."""
         from fizgig.klein.position import prc_img, prc_txt
         device = noisy.device
         b, _, h, w = noisy.shape
@@ -187,6 +189,8 @@ class KleinDriver(FamilyDriver):
         x = x.to(device=device, dtype=torch.float32)
         ctx = ctx.to(device=device, dtype=torch.float32)
         ctx_ids = ctx_ids.to(device)
+        if keep is not None:
+            x, x_ids = x[:, keep], x_ids[:, keep.to(x_ids.device)]
         n = x.shape[1]
         ref_tok, ref_ids = self._refs(refs, device)
         if ref_tok is not None:
@@ -195,17 +199,32 @@ class KleinDriver(FamilyDriver):
         ts = (t.to(device=device, dtype=torch.float32) * 1000.0 + 1) / 1000.0
         with torch.autocast(device_type=device.type, dtype=DTYPE):
             pred = dit(x=x, x_ids=x_ids, timesteps=ts, ctx=ctx, ctx_ids=ctx_ids, guidance=guidance)
+        if keep is not None:
+            return pred[:, :n]
         return rearrange(pred[:, :n], "b (h w) c -> b c h w", h=h, w=w)
 
-    def loss_at(self, dit, latents, noise, t, cond, *, refs=None, diff_ref=None, diff_weight=0.0):
+    def loss_at(self, dit, latents, noise, t, cond, *, refs=None, diff_ref=None, diff_weight=0.0, loss_mask=None,
+                prior=None, per=False, keep=None):
         """The training loss for a given latent, noise and t - the old trainer's arithmetic in its dtype order.
-        training_loss draws noise and t; tests call this directly to compare with the old trainer."""
+        training_loss draws noise and t; tests call this directly to compare with the old trainer. per: each
+        picture's own loss, (B,) (training_loss_batch)."""
         t = t.to(latents.device)
         t_ = t.view(-1, 1, 1, 1)
         noise = noise.to(device=latents.device, dtype=latents.dtype)
         noisy = (1 - t_) * latents + t_ * noise
+        if keep is not None:                    # Background kept: the kept tokens' rows, their own mask weights
+            tgt = (noise - latents.to(torch.float32)).flatten(2).transpose(1, 2)[:, keep]          # (1, k, C)
+            mwk = loss_mask.float().flatten(1)[:, keep]
+            base = prior_base(prior, loss_mask, lambda: self._forward(dit, noisy, t, cond, keep=keep).float())
+            pred = self._forward(dit, noisy, t, cond, keep=keep).float()
+            loss = weighted_loss((pred - tgt).pow(2).mean(dim=-1), None, mwk)
+            if base is not None:
+                loss = with_prior(loss, prior, base, (pred - base).pow(2).mean(dim=-1), mwk, None)
+            return loss
+        base = prior_base(prior, loss_mask, lambda: self._forward(dit, noisy, t, cond, refs))
         pred = self._forward(dit, noisy, t, cond, refs)
         target = noise - latents.to(torch.float32)
+        wt = None
         if diff_ref is not None and diff_weight > 0.0:
             # slider disentanglement, per latent token (Krea 2's formula)
             d = (latents.float() - diff_ref.to(latents.device).float()).abs().mean(dim=1).flatten(1)   # (1, N)
@@ -214,17 +233,43 @@ class KleinDriver(FamilyDriver):
             wt = (1.0 - float(diff_weight)) + float(diff_weight) * r
             wt = wt / wt.mean(dim=1, keepdim=True).clamp_min(1e-8)
             wt = torch.where(dm > 1e-6, wt, torch.ones_like(wt))
-            se = (pred.float() - target).pow(2).mean(dim=1).flatten(1)
-            return (se * wt).mean()
-        return F.mse_loss(pred.to(torch.float32), target)
+        mw = None if loss_mask is None else loss_mask.float().flatten(1)              # (1, N): one cell per token
+        if per:
+            return picture_losses((pred.float() - target).pow(2).mean(dim=1).flatten(1), wt, mw)
+        if wt is None and mw is None:
+            return F.mse_loss(pred.to(torch.float32), target)
+        loss = weighted_loss((pred.float() - target).pow(2).mean(dim=1).flatten(1), wt, mw)
+        if base is not None:
+            loss = with_prior(loss, prior, base, (pred.float() - base).pow(2).mean(dim=1).flatten(1), mw, wt)
+        return loss
 
     def training_loss(self, dit, latents, cond, generator, *, min_t=0.0, max_t=1.0, refs=None, diff_ref=None,
-                      diff_weight=0.0):
+                      diff_weight=0.0, loss_mask=None, prior=None):
         h, w = latents.shape[-2:]
         noise = torch.randn(latents.shape, generator=generator)
         t = self._sample_t(h * w, generator, min_t, max_t)
-        loss = self.loss_at(dit, latents, noise, t, cond, refs=refs, diff_ref=diff_ref, diff_weight=diff_weight)
+        keep = None
+        from fizgig.families import thinning
+        frac = thinning.wanted(self, loss_mask, refs, diff_ref, latents.shape[0])
+        if frac is not None:                                       # Background kept: part of the background left out
+            import logging
+            keep = thinning.kept_tokens(self, logging.getLogger(__name__), loss_mask.float().to(latents.device), 1,
+                                        int(cond["ctx_vec"].shape[-2]), generator, frac)
+        loss = self.loss_at(dit, latents, noise, t, cond, refs=refs, diff_ref=diff_ref, diff_weight=diff_weight,
+                            loss_mask=loss_mask, prior=prior, keep=keep)
         return loss, {"t": float(t.mean())}
+
+    def training_loss_batch(self, dit, latents, cond, generator, *, min_t=0.0, max_t=1.0, loss_mask=None):
+        """Batch Size above 1: each picture's noise and t drawn as training_loss draws them, picture by picture, then
+        one loss_at over the batch (its MSE, and a mask's per-picture weights, are the pictures' mean)."""
+        h, w = latents.shape[-2:]
+        noises, ts = [], []
+        for i in range(latents.shape[0]):
+            noises.append(torch.randn(latents[i:i + 1].shape, generator=generator))
+            ts.append(self._sample_t(h * w, generator, min_t, max_t))
+        t = torch.cat(ts)
+        per = self.loss_at(dit, latents, torch.cat(noises), t, cond, loss_mask=loss_mask, per=True)
+        return per.mean(), {"t": float(t.mean()), "per": per, "ts": [float(v) for v in t]}
 
     def noise_latents(self, latents, generator, *, min_t=0.0, max_t=1.0):
         h, w = latents.shape[-2:]
@@ -235,6 +280,11 @@ class KleinDriver(FamilyDriver):
 
     def predict(self, dit, state, cond):
         return self._forward(dit, state["xt"], state["t"], cond)
+
+    def trigger_text(self, tokenizer, caption):
+        """The encoder's chat template around the caption (training maps' trigger-word map); nothing dropped."""
+        return tokenizer.apply_chat_template([{"role": "user", "content": caption}], tokenize=False,
+                                             add_generation_prompt=True, enable_thinking=False), ""
 
     # ---- sampling (the old trainer's previews, split at the decode) -----------------------------
     @staticmethod
@@ -333,7 +383,7 @@ class KleinDriver(FamilyDriver):
         if sim:
             gb = float(sim)
         elif torch.cuda.is_available():
-            gb = torch.cuda.get_device_properties(0).total_memory / 1024 ** 3
+            gb = torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory / 1024 ** 3
         else:
             return 0, None, None
         if gb >= 23:

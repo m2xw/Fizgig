@@ -23,7 +23,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from fizgig.families.driver import Block, BlockGroup, FamilyDriver
+from fizgig.families.driver import Block, BlockGroup, FamilyDriver, picture_losses, prior_base, weighted_loss, with_prior
 from fizgig.moss_image import sampling as S
 
 logger = logging.getLogger(__name__)
@@ -146,9 +146,9 @@ class MOSSImageDriver(FamilyDriver):
         the free VRAM with room to run, else streamed layer-major from the CPU (embedder.MOSSTextEncoder) - still
         exact bf16, which OpenMOSS ask for (their text encoder is "much more unstable than DiT"), not 8-bit."""
         from fizgig.families.quant import free_vram_gb
-        from fizgig.moss_image.embedder import MOSSTextEncoder, TOKENIZER_REPO, from_file_wanted
+        from fizgig.moss_image.embedder import MOSSTextEncoder, TOKENIZER_REPO, ensure_chat_template, from_file_wanted
         from transformers import AutoTokenizer
-        tok = self.from_pretrained(AutoTokenizer, TOKENIZER_REPO, subfolder="tokenizer")
+        tok = ensure_chat_template(self.from_pretrained(AutoTokenizer, TOKENIZER_REPO, subfolder="tokenizer"))
         stream = free_vram_gb() < 18.0
         # streamed on a computer without the RAM to hold it (16 / 24 GB): read from the file, a layer at a time
         return MOSSTextEncoder(path, device=device, stream=stream, tokenizer=tok,
@@ -197,6 +197,11 @@ class MOSSImageDriver(FamilyDriver):
                                    ("proj.k.weight", "proj.qkv.weight", 1, 3),
                                    ("proj.v.weight", "proj.qkv.weight", 2, 3)))
 
+    def ft_cycle(self, cycle, offset, total):
+        # a fine-tune's Clean-end share counts rotations, not epochs: with several windows each epoch trains one, so
+        # an epoch-counted Split / Slide gave each window a different share, and its epochs moved with the card
+        self._ft_cycle = max(1, int(cycle))
+
     # ---- encoding -------------------------------------------------------------------------------
     @torch.no_grad()
     def encode_images(self, vae, images):
@@ -231,13 +236,14 @@ class MOSSImageDriver(FamilyDriver):
             sigma = min(max(math.ceil(T * s / T_CUTOFF), 1), T) / T
         return min_t + (max_t - min_t) * sigma
 
-    def _t_mu(self):
-        """lownoise_pct=P (the share of steps below sigma 0.5) moves the curve's centre; unset = the reference's.
-        Split, "A:N:B": A% for the first N epochs, then B%. Slide, "A:H:B:E": A% until epoch H, then in a straight
-        line down to B% by epoch E (and B% after); "A:H:B:E:R": and every R epochs after E, one epoch at A% again."""
+    def _share(self, epoch):
+        """(the Clean-end share for 1-based `epoch` as typed / computed, "" = the reference schedule; whether the epoch
+        trains at half the LR). lownoise_pct=P: one share. Split, "A:N:B": A% for the first N epochs, then B%. Slide,
+        "A:H:B:E": A% until epoch H, then sliding in a straight line to B% by epoch E (and B% after); "A:H:B:E:R": and
+        after E, the higher of A and B, with every Rth epoch at the lower one, at half the LR (A or B first): those
+        epochs reset structure, but at the full rate they cost likeness each time (Peter, 28 Oct 2026)."""
         pct = str(self.options.get("lownoise_pct", "") or "").replace("%", "").strip()
-        if not pct:
-            return T_MU
+        half = False
         if ":" in pct:
             try:
                 parts = [float(x) for x in pct.split(":")]
@@ -246,39 +252,85 @@ class MOSSImageDriver(FamilyDriver):
             except ValueError:
                 raise RuntimeError(f"Clean-end share '{pct}': give share:epochs:share (75:5:40 = 75% for the first 5 "
                                    "epochs, then 40%) or share:epoch:share:epoch (75:6:40:10 = 75% until epoch 6, "
-                                   "then down to 40% by epoch 10; a fifth number R = every R epochs after that, one "
-                                   "epoch at the first share)") from None
+                                   "then slides to 40% by epoch 10; a fifth number R = after that, the higher share, "
+                                   "with every Rth epoch at the lower one)") from None
             first, until, rest = parts[:3]
             end = parts[3] if len(parts) >= 4 else until
             every = int(parts[4]) if len(parts) == 5 else 0
-            e = self.epoch
+            cyc = getattr(self, "_ft_cycle", 0)
+            e = -(-int(epoch) // cyc) if cyc else int(epoch)      # a fine-tune: the rotation this epoch is in
             share = first if e <= until else rest if e >= end else first + (rest - first) * (e - until) / (end - until)
-            if every > 0 and e > end and (e - end) % every == 0:
-                share = first                     # a refresh epoch at the first share
+            if every > 0 and e > end:
+                refresh = (e - end) % every == 0      # the refresh epoch is at the lower share, the rest at the higher
+                share = min(first, rest) if refresh else max(first, rest)
+                half = first != rest and refresh
             pct = f"{round(share, 2):g}"
+        return pct, half
+
+    def step_policy(self, batch, epoch):
+        return False, (0.5 if self._share(epoch)[1] else 1.0)
+
+    def _t_mu(self):
+        """The timestep curve's centre for the epoch: lownoise_pct (_share) moves it so that share of steps lands
+        below sigma 0.5; unset = the reference's."""
+        pct, half = self._share(self.epoch)
+        if not pct:
+            return T_MU
         cached = getattr(self, "_mu_cached", None)
-        if cached is None or cached[0] != pct:
-            cached = self._mu_cached = (pct, mu_for_clean_share(pct))
-            logger.info(f"MOSS-Image: {pct}% of training steps at the clean end (sigma < 0.5) from epoch {self.epoch}, "
-                        f"Z mean {cached[1]:.2f} (reference -1.09, about 11%)")
+        if cached is None or cached[0] != (pct, half):
+            cached = self._mu_cached = ((pct, half), mu_for_clean_share(pct))
+            cyc = getattr(self, "_ft_cycle", 0)
+            when = f"rotation {-(-self.epoch // cyc)} (epoch {self.epoch})" if cyc else f"epoch {self.epoch}"
+            logger.info(f"MOSS-Image: {pct}% of training steps at the clean end (sigma < 0.5) from {when}, "
+                        f"Z mean {cached[1]:.2f} (reference -1.09, about 11%)"
+                        + (" - at half the learning rate (the lower share, after the slide)" if half else ""))
         return cached[1]
 
-    def _forward(self, dit, xt, t, cond):
+    def _forward(self, dit, xt, t, cond, keep=None):
         hidden = cond["hidden_states"]
         hidden = hidden if hidden.dim() == 3 else hidden[None]
         tt = torch.tensor([t * S.TRAIN_STEPS], device=xt.device)
+        if keep is not None:
+            return dit(xt, tt, hidden.to(xt.device), token_keep=keep)
         return dit(xt, tt, hidden.to(xt.device))
 
+    def _kept_loss(self, dit, xt, target, t, cond, mw, prior, frac, generator):
+        """training_loss with part of the background left out (Background kept, families/thinning.py): the kept
+        tokens' prediction against their own target under their own mask weights - the ordinary masked loss when
+        every token is kept. None when nothing would be left out this step."""
+        from fizgig.families import thinning
+        hidden = cond["hidden_states"]
+        keep = thinning.kept_tokens(self, logger, mw[:, None], 1, int(hidden.shape[-2]), generator, frac)
+        if keep is None:
+            return None
+        tgt = target.flatten(2)[0].transpose(0, 1)[keep]                                   # (k, 128)
+        w = mw.flatten(1)[:, keep]                                                         # (1, k)
+        base = prior_base(prior, mw, lambda: self._forward(dit, xt, t, cond, keep).float()[0])
+        pred = self._forward(dit, xt, t, cond, keep).float()[0]                            # (k, 128)
+        loss = weighted_loss((pred - tgt).pow(2).mean(dim=1)[None], None, w)
+        if base is not None:
+            loss = with_prior(loss, prior, base, (pred - base).pow(2).mean(dim=1)[None], w, None)
+        return loss, {"t": t}
+
     def training_loss(self, dit, latents, cond, generator, *, min_t=0.0, max_t=1.0, refs=None, diff_ref=None,
-                      diff_weight=0.0):
+                      diff_weight=0.0, loss_mask=None, prior=None):
         if refs:
             raise RuntimeError("MOSS-Image has no edit (reference-image) conditioning")
         x0 = latents.float()
         noise = torch.randn(x0.shape, generator=generator).to(x0.device)
         t = self._sample_t(generator, min_t, max_t, self._t_mu())
         xt = (1 - t) * x0 + t * noise
+        from fizgig.families.thinning import wanted
+        frac = wanted(self, loss_mask, refs, diff_ref, x0.shape[0])
+        if frac is not None:
+            out = self._kept_loss(dit, xt, noise - x0, t, cond, loss_mask.float().to(x0.device)[:, 0], prior, frac,
+                                  generator)
+            if out is not None:
+                return out
+        base = prior_base(prior, loss_mask, lambda: self._forward(dit, xt, t, cond))
         pred = self._forward(dit, xt, t, cond).float()
         target = noise - x0
+        wgt = None
         if diff_ref is not None and diff_weight > 0.0:
             # image-pair sliders (Krea 2's weighting): each token's error weighted by how much the two poles differ
             # there, so the slider learns what changes between them, not what they share
@@ -289,9 +341,41 @@ class MOSSImageDriver(FamilyDriver):
             wgt = wgt / wgt.mean().clamp_min(1e-8)
             if float(dm) <= 1e-6:
                 wgt = torch.ones_like(wgt)                      # identical pair: uniform, never all-zero
-            return ((pred - target).pow(2).mean(dim=1) * wgt).mean(), {"t": t}
-        # report eq. 3: per-token mean over channels, no sigma weighting
-        return F.mse_loss(pred, target), {"t": t}
+        mw = None if loss_mask is None else loss_mask.float().to(x0.device)[:, 0]             # (1, h, w)
+        if wgt is None and mw is None:
+            # report eq. 3: per-token mean over channels, no sigma weighting
+            return F.mse_loss(pred, target), {"t": t}
+        loss = weighted_loss((pred - target).pow(2).mean(dim=1), wgt, mw)
+        if base is not None:
+            loss = with_prior(loss, prior, base, (pred - base).pow(2).mean(dim=1), mw, wgt)
+        return loss, {"t": t}
+
+    def stack_conds(self, conds):
+        """Batch Size above 1: each picture keeps its own caption, unpadded - training_loss_batch runs the pictures
+        through the DiT one at a time at their own caption lengths, as OneTrainer's MOSS trainer does (#221): no
+        padding, no attention mask, each picture's pass exactly its batch-1 pass."""
+        return {"items": conds}
+
+    def training_loss_batch(self, dit, latents, cond, generator, *, min_t=0.0, max_t=1.0, loss_mask=None):
+        """Batch Size above 1: each picture's noise and t drawn as training_loss draws them, picture by picture, then
+        each picture through the DiT alone (its own caption length, no padding or mask) and ONE backward over the
+        pictures' mean MSE (a mask weighs each picture on its own). OneTrainer's MOSS forward loops the same way; with
+        a padded batch the masked attention fell back to PyTorch's slow kernel and every picture paid for the longest
+        caption (#221)."""
+        x0 = latents.float()
+        mu = self._t_mu()
+        noises, ts = [], []
+        for i in range(x0.shape[0]):
+            noises.append(torch.randn(x0[i:i + 1].shape, generator=generator))
+            ts.append(self._sample_t(generator, min_t, max_t, mu))
+        noise = torch.cat(noises).to(x0.device)
+        t = torch.tensor(ts, device=x0.device, dtype=torch.float32).view(-1, 1, 1, 1)
+        xt = (1 - t) * x0 + t * noise
+        pred = torch.cat([self._forward(dit, xt[i:i + 1], ts[i], c) for i, c in enumerate(cond["items"])]).float()
+        target = noise - x0
+        mw = None if loss_mask is None else loss_mask.float().to(x0.device)[:, 0]
+        per = picture_losses((pred - target).pow(2).mean(dim=1), mw)
+        return per.mean(), {"t": sum(ts) / len(ts), "per": per, "ts": [float(v) for v in ts]}
 
     def noise_latents(self, latents, generator, *, min_t=0.0, max_t=1.0):
         x0 = latents.float()
@@ -301,6 +385,13 @@ class MOSSImageDriver(FamilyDriver):
 
     def predict(self, dit, state, cond):
         return self._forward(dit, state["xt"], state["t"], cond)
+
+    def trigger_text(self, tokenizer, caption):
+        """The embedder's chat template (thinking on); nothing dropped (embedder.MossTextEncoder.template)."""
+        from fizgig.moss_image.embedder import ensure_chat_template
+        tok = ensure_chat_template(tokenizer)
+        return tok.apply_chat_template([{"role": "user", "content": caption}], tokenize=False,
+                                       add_generation_prompt=True, enable_thinking=True), ""
 
     # ---- sampling -------------------------------------------------------------------------------
     @torch.no_grad()

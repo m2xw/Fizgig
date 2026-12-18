@@ -34,10 +34,87 @@ class BlockGroup:
     blocks: list = field(default_factory=list)
 
 
+def weighted_loss(se, *weights):
+    """The mean of per-position squared errors `se` under the per-position weights that apply (each se's shape, or
+    None): an image-pair slider's difference weights, a masked-training mask. Their product is scaled to mean 1 per
+    image, so a picture counts the same however little of it is weighted; se.mean() when none apply."""
+    ws = [w for w in weights if w is not None]
+    if not ws:
+        return se.mean()
+    w = ws[0].to(se.device, se.dtype)
+    for x in ws[1:]:
+        w = w * x.to(se.device, se.dtype)
+    if w.dim() > 1:
+        w = w / w.mean(dim=tuple(range(1, w.dim())), keepdim=True).clamp_min(1e-8)
+    else:
+        w = w / w.mean().clamp_min(1e-8)
+    return (se * w).mean()
+
+
+def picture_losses(se, *weights):
+    """Batch Size above 1: each picture's weighted_loss, `se`'s first dim being the pictures -> (B,). Their mean is
+    weighted_loss over the batch (each picture's weights scaled to mean 1 on its own)."""
+    ws = [w for w in weights if w is not None]
+    if ws:
+        w = ws[0].to(se.device, se.dtype)
+        for x in ws[1:]:
+            w = w * x.to(se.device, se.dtype)
+        se = se * (w / w.mean(dim=tuple(range(1, w.dim())), keepdim=True).clamp_min(1e-8))
+    return se.reshape(se.shape[0], -1).mean(dim=1)
+
+
+def prior_base(prior, loss_mask, forward):
+    """Masked prior preservation: the model's own prediction at this step's noised input with the LoRA at 0
+    (prior.base runs `forward` that way), or None - no prior asked for, or a picture without a mask. Taken BEFORE the
+    training forward, as OneTrainer does, so the backward that follows is the training forward's own."""
+    return None if prior is None or loss_mask is None else prior.base(forward)
+
+
+def with_prior(loss, prior, base, se_base, mw, *weights):
+    """loss plus masked prior preservation (OneTrainer's masked_losses_with_prior): outside the mask (1 - its weight,
+    so black counts 1 - floor) the prediction is pulled toward `base`, the model's own with the LoRA at 0, at the
+    prior's weight, normalised over that area as the inside is over its own. se_base: the per-position squared
+    error against base, the shape `loss` was taken over."""
+    if base is None or mw is None:
+        return loss
+    # clamped: a face boost (weights above 1, inside the mask) never makes the outside negative
+    return loss + float(prior.weight) * weighted_loss(se_base, *weights, (1.0 - mw).clamp_min(0.0))
+
+
+def release_memory():
+    """Free what was just dropped, now: a garbage collection, then the card's cache back. A model is often a reference
+    cycle (transformers' modules), so dropping it frees nothing until Python's collector happens to run - Flux 3's
+    Qwen3-VL-4B text encoder kept 6.8 GB on the card through a whole run (bf16 couldn't even load on a 16 GB card)."""
+    import gc
+    gc.collect()
+    try:
+        import torch
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except ImportError:
+        pass
+
+
 class FamilyDriver:
     """Subclass per family. `description` is the family's FamilyDescription."""
 
     description = None
+
+    def __init_subclass__(cls, **kw):
+        """Every driver's unload_text_encoder frees what it dropped before it returns (release_memory), whoever calls
+        it - caching, previews, loss watch, the workbench."""
+        super().__init_subclass__(**kw)
+        fn = cls.__dict__.get("unload_text_encoder")
+        if fn is None or getattr(fn, "_releases", False):
+            return
+
+        def unload_text_encoder(self, te, *a, _fn=fn, **k):
+            out = _fn(self, te, *a, **k)
+            release_memory()
+            return out
+        unload_text_encoder.__doc__ = fn.__doc__
+        unload_text_encoder._releases = True
+        cls.unload_text_encoder = unload_text_encoder
 
     # ---- models ---------------------------------------------------------------------------------
     def load_dit(self, path: str, device):
@@ -45,7 +122,23 @@ class FamilyDriver:
         INT8 / NF4 are applied afterwards by families/quant.py to the block map's Linears; the driver only loads."""
         raise NotImplementedError
 
+    def precision_problem(self, precision: str, dit_path: str) -> str:
+        """Why this DiT file can't load at `precision` ("" = it can), for a precision only some files support
+        (MiniMax H3's int8 needs a pruned file, not the full unpruned one, #357). Start refuses an
+        explicit pick (launch.precision_problems); Auto leaves it out (quant.plan with dit_path)."""
+        return ""
+
+    def dit_gb(self, path: str) -> float:
+        """The DiT as load_dit loads it, in GB, for sizing precision and RAM: the file's size. A driver that
+        decodes a smaller file at load (an int8 build read as bf16) gives the decoded size."""
+        return os.path.getsize(path) / 1e9
+
     # ---- block swap (optional) --------------------------------------------------------------------
+    send_only_block_swap = False
+    # Background kept (masked training; train.py --background_kept, description.background_thinning): the trainer sets
+    # the share of the background to send through the model, 0-1; None = all (families/thinning.py)
+    background_kept = None
+
     def max_blocks_to_swap(self, dit=None) -> int:
         """How many blocks may stream between CPU and GPU; 0 = the family has no block swap."""
         return 0
@@ -180,6 +273,12 @@ class FamilyDriver:
         family that keeps its own cache layout (H3's hidden_states + audio rows) maps its keys here."""
         return {k[len("cond__"):]: v.to(device) for k, v in batch.items() if k.startswith("cond__")}
 
+    def save_text_cache(self, item, cond: dict) -> None:
+        """A caption re-encoded mid-run (a Problem Images edit, auto-recaption) written to the item's text cache, in
+        the layout batch_cond reads. Default: the shared `cond__` file. A family with its own layout (H3) writes that."""
+        from fizgig.families import cache
+        cache.save_cond(self.description, item, cond)
+
     # ---- edit training (optional) -----------------------------------------------------------------
     supports_references = False       # reference ("before") images: pair datasets and edit previews
 
@@ -194,15 +293,51 @@ class FamilyDriver:
 
     # ---- training -------------------------------------------------------------------------------
     def training_loss(self, dit, latents, cond: dict, generator, *, min_t: float = 0.0, max_t: float = 1.0,
-                      refs=None, diff_ref=None, diff_weight: float = 0.0):
+                      refs=None, diff_ref=None, diff_weight: float = 0.0, loss_mask=None, prior=None):
         """One training forward. latents (1, C, h, w) on device, cond = the cached dict (batched), refs = the pair's
         reference latents [(1, C, rh, rw), ...] (edit training) or None. diff_ref / diff_weight (image-pair
         sliders): weight each token's error by how much latents and diff_ref differ there, so the slider learns
-        what changes between the poles and not what they share.
+        what changes between the poles and not what they share. loss_mask (masked training, a family with
+        `masked_training` in its description): (1, 1, h, w) per-cell weights on the latent's grid - brought onto the
+        family's tokens as the slider weights are and combined through weighted_loss. prior (masked prior
+        preservation, with a loss_mask): prior_base() before the training forward, with_prior() on the loss.
         Returns (loss tensor, info dict e.g. {"t": 0.63}). Owns the family's noise/target/timestep rules."""
         raise NotImplementedError
 
+    def training_loss_batch(self, dit, latents, cond: dict, generator, *, min_t: float = 0.0, max_t: float = 1.0,
+                            loss_mask=None):
+        """Batch Size above 1 (description batch_training): latents (B, C, h, w) of one bucket, cond = the B pictures'
+        batch_cond dicts joined by stack_conds, loss_mask (B, 1, h, w) or None. Each picture draws its noise and
+        timestep in the order B training_loss calls would, so with the same generator the loss is the mean of
+        theirs. Returns (loss tensor, info dict with "t", the pictures' mean; "per", each picture's own loss (B,) as
+        its training_loss would give it (picture_losses), and "ts", each picture's t) - the per-image loss watch
+        weighs and records the pictures one by one from them."""
+        raise NotImplementedError
+
+    def stack_conds(self, conds: list):
+        """B pictures' batch_cond dicts (each batch 1) -> one dict with a batch of B, or None when their shapes
+        differ: the trainer then runs each shape's pictures as their own group. Nothing is padded, so a group trains
+        as its pictures would one at a time."""
+        import torch
+        keys = list(conds[0])
+        if any(list(c) != keys for c in conds):
+            return None
+        out = {}
+        for k in keys:
+            vs = [c[k] for c in conds]
+            if not all(torch.is_tensor(v) and v.shape == vs[0].shape for v in vs):
+                return None
+            out[k] = torch.cat(vs)
+        return out
+
     # ---- prompt-pair sliders (optional) ------------------------------------------------------------
+    def set_preview_keyframes(self, vae, paths: dict) -> None:
+        """The Samples tab's First / Last frame ({"first": path, "last": path}) for a family that declares
+        preview_keyframes: its clip previews start / end on them, encoded through `vae` at each preview's size."""
+        import logging
+        logging.getLogger(__name__).warning("[sample] %s previews take no first / last frame - ignored",
+                                            self.description.display_name)
+
     def slider_setup(self, group) -> None:
         """A slider run's data is known (an image-pair group, or a prompt slider's practice bank)."""
 
@@ -232,6 +367,44 @@ class FamilyDriver:
     def predict(self, dit, state: dict, cond: dict):
         """The model's prediction at a noise_latents() state for this conditioning (batched dict)."""
         raise NotImplementedError
+
+    def map_target(self, latents, state: dict):
+        """What predict() should return at this noise_latents() state - the training target, for the training maps'
+        per-pixel error. Default: flow matching (x_t = (1 - t) x0 + t noise, target noise - x0), recovered from the
+        state as (x_t - x0) / t. A family with another target overrides it."""
+        import torch
+        t = state["t"]
+        t = t.float().view(-1, *([1] * (latents.dim() - 1))).to(latents.device) if torch.is_tensor(t) else float(t)
+        return (state["xt"].float() - latents.float()) / t
+
+    def trigger_text(self, tokenizer, caption: str):
+        """For the trigger-word attention map (description.trigger_attention): (the prompt exactly as this family's
+        text encoder builds it around the caption, the leading part of it the encoder drops before the DiT sees the
+        text). The tokenizer is trigger_tokenizer()'s. None: no trigger map."""
+        return None
+
+    def trigger_tokenizer(self):
+        """The tokenizer whose pieces are the DiT's text keys, in its fast form (character offsets). Default: the
+        family's caption tokenizer (families/trigger_check)."""
+        from fizgig.families import trigger_check
+        return trigger_check.fast_tokenizer(self.description.key)
+
+    def trigger_key_positions(self, caption: str, word: str):
+        """The word's positions among the DiT's text keys (from where the text starts), [] when the caption doesn't
+        have it, None when the family has no trigger map. Default: trigger_text() through trigger_tokenizer(); a
+        family whose keys aren't its tokens one for one (SDXL's 77-token chunks) overrides it."""
+        tok = self.trigger_tokenizer()
+        built = self.trigger_text(tok, caption)
+        if built is None:
+            return None
+        from fizgig.training.attn_probe import trigger_positions
+        return trigger_positions(tok, built[0], built[1], caption, word)
+
+    def trigger_attention_hooks(self, dit):
+        """A context manager put around the trigger-word map's forward, for a model that needs hooks installed to
+        reach its attention (SDXL's diffusers UNet: its cross-attention processors). Default: nothing."""
+        import contextlib
+        return contextlib.nullcontext()
 
     # ---- sampling -------------------------------------------------------------------------------
     def initial_noise(self, seed: int, width: int, height: int):
@@ -307,6 +480,12 @@ class FamilyDriver:
         Default: as is."""
         return sd
 
+    def export_lora_state_dict(self, sd: dict) -> dict:
+        """The LoRA file's tensors as written for export - the inverse of convert_lora_state_dict. Fibo 2.0's ComfyUI
+        driver fuses the separate q/k/v (and w1/w3) projections back together here so the exported keys match the
+        ComfyUI checkpoint; default: as is."""
+        return sd
+
     def lora_target_names(self, dit) -> list:
         """Dotted module names (relative to dit) of the Linears a LoRA wraps: every module in the block map."""
         return [m for g in self.block_map(dit) for b in g.blocks for m in b.modules]
@@ -344,6 +523,14 @@ class FamilyDriver:
         from fizgig.families.ft import source_unfit_reason
         return source_unfit_reason(path)
 
+    def ft_load_mp(self, group):
+        """Megapixels the fine-tune plans its activations at: the run's largest bucket. A video family whose clips
+        cost by their token load (frames x area) returns that instead."""
+        try:
+            return max(k[-2] * k[-1] / 1e6 for ds in group.datasets for k in ds.batch_manager.bucket_resos)
+        except Exception:
+            return None
+
     def install_ft_streamer(self, dit, streamer) -> None:
         """Hand the fine-tune's block streamer to the model: it implements the block-swap interface the forward
         already calls (wait_for_block / submit_move_blocks_forward). The default suits the common
@@ -359,11 +546,12 @@ class FamilyDriver:
         dit.offloader = streamer
         dit.blocks_to_swap = 1
 
-    def frozen_file_added(self, dit, path: str, strength: float, role: str) -> None:
+    def frozen_file_added(self, dit, path: str, strength: float, role: str) -> int:
         """A frozen LoRA file (role "adapter": on for training, off in previews; "context": on for both; "speed": the
         preview speed LoRA, on for previews only) has been
         added to the family LoRA. A family whose LoRAs carry weights the family LoRA cannot wrap (H3's AdaLN rows on
-        the pruned base, injected at run time) applies them here."""
+        the pruned base, injected at run time) applies them here and returns how many it applied."""
+        return 0
 
     # ---- room beside the training model (preview decode, override encode) ----------------------------
     def park_for(self, dit, device, need_gb, purpose: str):
@@ -395,13 +583,14 @@ class FamilyDriver:
         The DiT's forward must call a block that has `_handles_checkpointing` directly, without its own checkpoint."""
         raise NotImplementedError
 
-    def compile_blocks(self, dit, boundary: str = "inside", blocks_to_swap: int = 0) -> None:
+    def compile_blocks(self, dit, boundary: str = "inside", blocks_to_swap: int = 0,
+                       allow_stream_swap: bool = False) -> None:
         """torch.compile the transformer blocks, in place, after every adapter has patched the forwards. `boundary`
         places the gradient checkpoint inside or outside the compiled region. Refuses (logs, runs eager) what it
-        cannot compile: block swap, no triton, no host C compiler."""
+        cannot compile: classic block swap, no triton, no host C compiler."""
         from fizgig.families.compile import compile_blocks
         compile_blocks(dit, self.compile_targets(dit), blocks_to_swap, boundary=boundary,
-                       fullgraph=self.description.compile_fullgraph)
+                       fullgraph=self.description.compile_fullgraph, allow_stream_swap=allow_stream_swap)
 
     def plan_run(self, precision: str, blocks_to_swap: int, *, group, run: dict) -> Optional[tuple]:
         """The family's own Auto plan, or None for the shared one (quant.plan over the description's train_memory).
@@ -410,6 +599,22 @@ class FamilyDriver:
         settings a family plans for reach it as its own options (set_options). Returns (precision, blocks_to_swap,
         why)."""
         return None
+
+    def plan_pictures(self, precision: str, blocks_to_swap: int, *, megapixels: float, pictures: int,
+                      run: dict) -> Optional[tuple]:
+        """A family with its own Auto plan (plan_run): that plan for pictures of `megapixels`, `pictures` a step,
+        with no dataset - (precision, blocks_to_swap) - for the Batch size note and a moved run's batch
+        (web/batch_plan). None: the shared plan over the description's train_memory."""
+        return None
+
+    def nogc_load(self, group) -> tuple:
+        """What the checkpointing-off figures are read at: (kind, megapixels). kind "" reads
+        description.train_memory_nogc[precision], any other reads [f"{precision}:{kind}"]. Default: the largest
+        bucket, as stills."""
+        try:
+            return "", max(k[-2] * k[-1] / 1e6 for ds in group.datasets for k in ds.batch_manager.bucket_resos)
+        except Exception:
+            return "", 1.0
 
     def load_planned(self, path, device, precision: str, blocks_to_swap: int) -> Optional[tuple]:
         """Load the base at `precision` with `blocks_to_swap` streamed, the driver's own way - (dit, swapped) - or
@@ -429,13 +634,14 @@ class FamilyDriver:
         d = self.description
         if mode == "outside":
             return "outside", ""
+        pref, old = self._torch_boundary()
         if mode != "auto":
-            b, why = self._compile_fit(precision, mp, d.compile_boundary)
+            b, why = self._compile_fit(precision, mp, pref)
             if not b:                       # On still compiles: the leanest boundary, with a warning
                 return "outside", ("on: " + why.replace(" - running uncompiled", "") +
                                    " - compiling with the checkpoint outside the graph anyway (it may run out of "
                                    "memory; Off or Auto avoid that)")
-            return b, (why if b != d.compile_boundary else "")
+            return b, "; ".join(w for w in (old, why if b != pref else "") if w)
         from fizgig.utils.capabilities import compile_blocker
         blocked = compile_blocker(blocks_to_swap)
         if blocked:
@@ -447,11 +653,26 @@ class FamilyDriver:
         if total_steps < pay:
             return False, (f"{total_steps} steps on the {precision.upper()} path — compile pays back after ~{pay}, "
                            "so this run is quicker uncompiled")
-        b, fit = self._compile_fit(precision, mp, d.compile_boundary)
+        b, fit = self._compile_fit(precision, mp, pref)
         if not b:
             return False, fit
         return b, (f"{total_steps} steps on the {precision.upper()} path — compile pays back within ~{pay} steps and "
-                   f"this run is longer" + (f"; {fit}" if fit else ""))
+                   f"this run is longer" + "".join(f"; {w}" for w in (old, fit) if w))
+
+    def _torch_boundary(self):
+        """(boundary, why): the description's, except "inside" on a PyTorch older than compile_inside_min_torch, which
+        keeps the checkpoint outside (the old memory)."""
+        d = self.description
+        need = d.compile_inside_min_torch
+        if d.compile_boundary != "inside" or not need:
+            return d.compile_boundary, ""
+        import torch
+        have = tuple(int(p) for p in torch.__version__.split("+")[0].split(".")[:2])
+        if have >= tuple(int(p) for p in need.split(".")[:2]):
+            return "inside", ""
+        return "outside", (f"PyTorch {torch.__version__.split('+')[0]} is older than {need}, so the checkpoint stays "
+                           f"outside the compiled blocks (inside needs more memory on it) - run the updater for "
+                           f"PyTorch {need}")
 
     def _compile_fit(self, precision, mp, preferred):
         """(boundary, why) by the description's measured compiled peaks (compile_memory) against free VRAM: the

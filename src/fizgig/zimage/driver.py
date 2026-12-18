@@ -15,7 +15,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from fizgig.families.driver import FamilyDriver
+from fizgig.families.driver import FamilyDriver, picture_losses, prior_base, weighted_loss, with_prior
 from fizgig.zimage import pipeline as P
 
 DTYPE = torch.bfloat16
@@ -45,6 +45,58 @@ class ZImageDriver(FamilyDriver):
     def load_dit(self, path, device):
         from fizgig.zimage.model import load_zimage_dit
         return load_zimage_dit(path, device, DTYPE).eval().requires_grad_(False)
+
+    # ---- Z-Image Base: training previews on the Turbo checkpoint (train_preview_checkpoint), as MOSS-Image's SFT ------
+    def park_for_preview(self, dit, device):
+        """Stream all but two of the training model's layers so Turbo fits beside it; an NF4 base cannot stream and
+        is small - left as it is (token None)."""
+        if getattr(dit, "_nf4_quantized", False):
+            return None
+        orig = int(dit.blocks_to_swap or 0)
+        dit.enable_block_swap(len(dit.layers) - 2, torch.device(device), True)
+        dit.prepare_block_swap_before_forward()
+        return orig
+
+    def load_preview_checkpoint(self, path, device, int8=False):
+        """The Turbo DiT for this preview round, sized to the VRAM left beside the parked training model: bf16 when it
+        fits with room for the render, else INT8, with layers streamed (forward-only) when even that does not fit."""
+        import logging
+        import os
+        from fizgig.families import quant
+        cuda = torch.cuda.is_available() and torch.device(device).type == "cuda"
+        if cuda:
+            torch.cuda.empty_cache()
+        free = quant.free_vram_gb() if cuda else float("inf")
+        size = os.path.getsize(path) / 1024 ** 3
+        if "convrot" in os.path.basename(path).lower() or "int8" in os.path.basename(path).lower():
+            size *= 2                       # int8 on disk, bf16 once decoded
+        room = 4.0                          # a 1024 px render + the VAE decode
+        precision = "int8" if int8 or free < size + room else "bf16"
+        need = (size / 2 if precision == "int8" else size) + room
+        swap = 0
+        if free < need:
+            per_layer = (size / 2 if precision == "int8" else size) / self.description.n_blocks
+            swap = min(self.max_blocks_to_swap(), max(1, int((need - free) / max(per_layer, 1e-3)) + 2))
+        m, swapped = quant.load_base(self, path, device, precision, swap, supports_backward=False)
+        if swapped:
+            self.block_swap_mode(m, inference=True)
+        logging.getLogger(__name__).info(f"[sample] Turbo checkpoint: {precision}, {swapped} layers streamed"
+                                         + (f" ({free:.1f} GB free)" if cuda else ""))
+        return m.eval().requires_grad_(False), swapped
+
+    def unpark_after_preview(self, dit, device, token):
+        """The run's own swap back, or with none the preview-time offloader torn down and the model back on the GPU."""
+        if token is None:
+            return
+        device = torch.device(device)
+        if token > 0:
+            dit.enable_block_swap(token, device, True)
+            dit.move_to_device_except_swap_blocks(device)
+        else:
+            from fizgig.families import quant
+            dit.disable_block_swap()
+            quant.move(dit, device)
+        dit.switch_block_swap_for_training()
 
     def max_blocks_to_swap(self, dit=None):
         return (len(dit.layers) if dit is not None else self.description.n_blocks) - 2
@@ -106,15 +158,24 @@ class ZImageDriver(FamilyDriver):
 
     # ---- training -------------------------------------------------------------------------------
     def training_loss(self, dit, latents, cond, generator, *, min_t=0.0, max_t=1.0, refs=None, diff_ref=None,
-                      diff_weight=0.0):
+                      diff_weight=0.0, loss_mask=None, prior=None):
         x0 = latents.float()
         n = x0.shape[0]
         sig = self._sample_sigma(n, generator, min_t, max_t).to(x0.device)
         noise = torch.randn(x0.shape, generator=generator).to(x0.device)
         sb = sig.view(-1, 1, 1, 1)
         xt = (1 - sb) * x0 + sb * noise
+        from fizgig.families import thinning
+        frac = thinning.wanted(self, loss_mask, refs, diff_ref, n)
+        if frac is not None and cond.get("mask") is None:         # Background kept: part of the background left out
+            out = self._kept_loss(dit, xt, noise - x0, sig, _cap(cond, 0)[0], loss_mask.float().to(x0.device), prior,
+                                  frac, generator)
+            if out is not None:
+                return out
+        base = prior_base(prior, loss_mask, lambda: self._velocity(dit, xt, sig, [_cap(cond, i) for i in range(n)]))
         pred = self._velocity(dit, xt, sig, [_cap(cond, i) for i in range(n)])
         target = noise - x0
+        w = None
         if diff_ref is not None and diff_weight > 0.0:
             # slider pairs: positions where the two poles differ count more (Krea 2's formula, as Qwen and Anima)
             d = (x0 - diff_ref.to(x0.device).float()).abs().mean(dim=1).flatten(1)     # (B, h*w)
@@ -123,9 +184,65 @@ class ZImageDriver(FamilyDriver):
             w = (1.0 - float(diff_weight)) + float(diff_weight) * r
             w = w / w.mean(dim=1, keepdim=True).clamp_min(1e-8)
             w = torch.where(dm > 1e-6, w, torch.ones_like(w))      # identical pair: uniform, never all-zero
-            se = (pred - target).pow(2).mean(dim=1).flatten(1)
-            return (se * w).mean(), {"t": float(sig.mean())}
-        return F.mse_loss(pred, target), {"t": float(sig.mean())}
+        mw = None if loss_mask is None else loss_mask.float().to(x0.device).flatten(1)        # (B, h*w)
+        if w is None and mw is None:
+            return F.mse_loss(pred, target), {"t": float(sig.mean())}
+        loss = weighted_loss((pred - target).pow(2).mean(dim=1).flatten(1), w, mw)
+        if base is not None:
+            loss = with_prior(loss, prior, base, (pred.float() - base).pow(2).mean(dim=1).flatten(1), mw, w)
+        return loss, {"t": float(sig.mean())}
+
+    @staticmethod
+    def _rows(x):
+        """(1, C, H, W) -> (tokens, 4, C): each 2 x 2 patch's four latent positions, in the DiT's own token order and
+        layout (model.patchify_and_embed)."""
+        _, c, h, w = x.shape
+        return x[0].view(c, h // 2, 2, w // 2, 2).permute(1, 3, 2, 4, 0).reshape(-1, 4, c)
+
+    def _kept_loss(self, dit, xt, target, sig, cap, mw, prior, frac, generator):
+        """training_loss with part of the background left out (Background kept, families/thinning.py): the kept
+        tokens' prediction against their own target, latent position by latent position, under their own mask weights
+        - the ordinary masked loss when every token is kept. None when nothing would be left out this step."""
+        import logging
+        from fizgig.families import thinning
+        keep = thinning.kept_tokens(self, logging.getLogger(__name__), mw, 2, int(cap.shape[0]), generator, frac)
+        if keep is None:
+            return None
+        tgt = self._rows(target)[keep]                                                   # (k, 4, C)
+        w = self._rows(mw)[keep][..., 0].reshape(1, -1)                                  # (1, k * 4)
+        t = (1.0 - sig).to(xt.device, torch.float32)
+
+        def run():
+            rows = dit([xt[0].unsqueeze(1).to(DTYPE)], t, [cap.to(xt.device, DTYPE)], token_keep=keep)
+            return -rows.float().reshape(-1, 4, tgt.shape[-1])
+        base = prior_base(prior, mw, run)
+        pred = run()
+        loss = weighted_loss((pred - tgt).pow(2).mean(dim=-1).reshape(1, -1), None, w)
+        if base is not None:
+            loss = with_prior(loss, prior, base, (pred - base).pow(2).mean(dim=-1).reshape(1, -1), w, None)
+        return loss, {"t": float(sig.mean())}
+
+    def stack_conds(self, conds):
+        """Batch Size above 1: every picture's own caption, kept apart - the DiT takes a list of captions of any
+        lengths (_velocity), so a batch never pads one."""
+        return {"items": conds}
+
+    def training_loss_batch(self, dit, latents, cond, generator, *, min_t=0.0, max_t=1.0, loss_mask=None):
+        """Batch Size above 1: each picture's sigma and noise drawn as training_loss draws them, picture by picture,
+        one DiT call over the list of captions; the MSE (and a mask's per-picture weights) is the pictures' mean."""
+        x0 = latents.float()
+        sigs, noises = [], []
+        for i in range(x0.shape[0]):
+            sigs.append(self._sample_sigma(1, generator, min_t, max_t))
+            noises.append(torch.randn(x0[i:i + 1].shape, generator=generator))
+        sig, noise = torch.cat(sigs).to(x0.device), torch.cat(noises).to(x0.device)
+        sb = sig.view(-1, 1, 1, 1)
+        xt = (1 - sb) * x0 + sb * noise
+        pred = self._velocity(dit, xt, sig, [_cap(c, 0) for c in cond["items"]])
+        target = noise - x0
+        mw = None if loss_mask is None else loss_mask.float().to(x0.device).flatten(1)
+        per = picture_losses((pred - target).pow(2).mean(dim=1).flatten(1), mw)
+        return per.mean(), {"t": float(sig.mean()), "per": per, "ts": [float(v) for v in sig.reshape(-1)]}
 
     def noise_latents(self, latents, generator, *, min_t=0.0, max_t=1.0):
         x0 = latents.float()
@@ -133,6 +250,11 @@ class ZImageDriver(FamilyDriver):
         noise = torch.randn(x0.shape, generator=generator).to(x0.device)
         sb = sig.view(-1, 1, 1, 1)
         return {"xt": (1 - sb) * x0 + sb * noise, "t": sig}
+
+    def trigger_text(self, tokenizer, caption):
+        """The encoder's chat template around the caption (training maps' trigger-word map); nothing dropped."""
+        return tokenizer.apply_chat_template([{"role": "user", "content": caption}], tokenize=False,
+                                             add_generation_prompt=True, enable_thinking=True), ""
 
     def predict(self, dit, state, cond):
         n = state["xt"].shape[0]
@@ -149,7 +271,9 @@ class ZImageDriver(FamilyDriver):
                  noise=None, on_step=None, refs=None):
         device = next(dit.parameters()).device
         x = (noise if noise is not None else self.initial_noise(seed, width, height)).to(device, torch.float32)
-        shift = float(dict(options).get("shift", P.DEFAULT_SHIFT))
+        # the family's own schedule when the caller gives none (training previews): Turbo's shift 3, Base's 6
+        own = self.description.default_sampling() if getattr(self, "description", None) is not None else None
+        shift = float(dict(options).get("shift", dict(own.options if own else ()).get("shift", P.DEFAULT_SHIFT)))
         sig = (torch.tensor(list(sigmas) + [0.0]) if sigmas is not None and len(sigmas) == steps
                else P.sigmas(steps, shift))
         cap = [_cap(cond)]

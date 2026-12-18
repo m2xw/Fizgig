@@ -3,6 +3,7 @@ to train the same: the same model files and Preferences keys, ComfyUI-compatible
 its own cache files (arch_id krea2drv - the cache layout differs from the original's, so its caches are rebuilt).
 Facts are the original trainer's (src/fizgig/krea2/trainer.py - removed with the original family on 30 Sep 2026, in git history - utils.py, sampling.py), cited per value.
 """
+from fizgig.training.optimizers import MUON_DEFAULT_ARGS
 from fizgig.families.description import (
     GENERAL_NEGATIVE,
     FamilyDescription, LoRAFormat, ModelFile, SamplingSettings, SpeedLoRA, TextEncoderBuild,
@@ -19,7 +20,7 @@ def _preset(rank, lr=1e-4, adaptive=None, epochs=30, slider=False, mp="0.25"):
         "NETWORK_DIM": rank, "NETWORK_ALPHA": rank, "NETWORK_TYPE": "LoRA (standard)", "LEARNING_RATE": lr,
         "MAX_TRAIN_EPOCHS": epochs, "SAVE_EVERY_N_EPOCHS": 1, "SEED": 42, "FAMILY_SLIDER": slider,
         "ADAPTIVE_LR": adaptive is not None, "ADAPTIVE_LR_MIN": lo, "ADAPTIVE_LR_MAX": hi,
-        "OPTIMIZER_TYPE": "adamw8bit", "GRADIENT_ACCUMULATION": 1, "MAX_GRAD_NORM": 1.0,
+        "OPTIMIZER_TYPE": "muon", "OPTIMIZER_ARGS": MUON_DEFAULT_ARGS, "GRADIENT_ACCUMULATION": 1, "MAX_GRAD_NORM": 1.0,
         "DATASET_MEGAPIXELS": mp, "BLOCKS_SWAP": "Auto (detect from GPU)",
         "FAMILY_PRECISION": "Auto (fits your free VRAM)", "FAMILY_EMA": "0.98 (recommended)",
         "KREA2_LOSS_WATCH": True, "KREA2_PER_IMAGE_LR": True, "KREA2_AUTO_RECAPTION": False,
@@ -31,6 +32,12 @@ def _preset(rank, lr=1e-4, adaptive=None, epochs=30, slider=False, mp="0.25"):
 
 KREA2 = FamilyDescription(
     key="krea2",
+    trigger_attention=True,           # training maps' trigger-word map (an experiment)
+    start_lr_bands=(("lora", 3e-5, 3e-4), ("slider", 7e-5, 6e-4)),
+    masked_training=True,
+    background_thinning=True,         # Background kept: krea2/driver.py training_loss (keep)
+    batch_training=True,              # Batch size (Other Options): training_loss_batch, exact per picture
+    batch_gb=(1.2, 2.0),            # GB each extra picture takes: fixed, per MP (batch 1 vs 3)
     arch_id="krea2drv",
     display_name="Krea 2",
     gui_label="Krea 2",
@@ -108,6 +115,8 @@ KREA2 = FamilyDescription(
     precisions=("int8", "nf4", "bf16"),
     auto_precisions=("int8", "nf4"),
     compiles=True,
+    native_gqa=True,
+    swap_ring_size=True,
     compile_hint=(
     "Auto (recommended) turns torch.compile on only when this run is long enough to repay it. "
     "It fuses the per-matmul quantise/dequantise work that bounds the INT8 and NF4 paths — "
@@ -125,9 +134,10 @@ KREA2 = FamilyDescription(
         note="The distilled Turbo: CFG-free, mu pinned at 1.15, as the original workbench.",
         source="the original Krea 2 workbench engine (removed with the original family)"),
     int8_attention=True,              # workbench renders: comfy-kitchen's INT8 attention
-    activation_cache=True,            # Turbo Preview: step-1 replay, identical to a full render
+    activation_cache=True,            # Reuse unchanged blocks: step-1 replay, identical to a full render
     finetune=True,
     workbench=("repair", "profiler", "extract", "royale"),
+    workbench_engine="fizgig.krea2.workbench:Krea2WorkbenchEngine",
     # the text-fusion boosts (15 Sep 2026, #137): the four text-fusion blocks at x2 / x3, everything else untouched.
     # Measured across several LoRAs, x3 lifted the detail metric ~72 -> ~77 and likeness 2-7 points on every LoRA but
     # an overtrained one, composition unchanged
@@ -144,6 +154,12 @@ KREA2 = FamilyDescription(
     # INT8 + 16 swapped blocks peaked 12.7 / 12.9 on the same run
     train_memory={"int8": (((0.25, 16.2), (1.0, 19.1)), 0.42), "nf4": (((0.25, 11.4), (1.0, 15.0)), 0.0),
                   "bf16": (((0.25, 26.0), (1.0, 28.9)), 0.84)},
+    # without gradient checkpointing: reserved peaks, compiled, ranks 8-16, previews on, RTX PRO 6000 (24 Oct 2026 night; the 2.0 points on real 2 MP photos)
+    train_memory_nogc={"int8": ((0.25, 23.2), (0.37, 26.8), (0.5, 30.4), (0.75, 37.6), (1.05, 44.9), (1.5, 57.7), (2.0, 69.9)),
+                       "bf16": ((0.25, 34.4), (0.37, 38.1), (0.5, 41.8), (0.75, 49.2), (1.05, 56.9), (1.5, 69.8), (2.0, 82.4))},
+    # partial checkpointing (quant.plan_partial_checkpointing): every block checkpointed (outside the graph), GB per
+    # block without it = the larger of the half-off and all-off slopes; RTX PRO 6000, previews on, 24 Oct 2026
+    train_memory_partial={"int8": (28, ((1.0, 18.2, 0.96), (1.5, 19.2, 1.38), (2.0, 20.4, 1.78)))},
     optimizers=("adamw8bit", "adamw"),
     # the original's Automagic setup (Peter, 17 Sep 2026): the 264 Linears converge at very different speeds, and the
     # text-fusion stack (under-trained by the recipe) is the minority one shared rate outvotes; a 16-step sign window
@@ -180,6 +196,7 @@ KREA2 = FamilyDescription(
     ),
     preview_speed_lora="Krea 2 Turbo LoRA (8-step)",
     preview_speed_steps=10,
+    preview_small_card_cap=768,       # previews on a card under 20 GB: canvas capped to 768 px (#123)
     preview_speed_strength=0.7,       # Samples previews: Turbo 0.7, 10 steps, CFG 1 (Peter's setup)
     preview_steps=8,
     preview_cfg=1.0,
@@ -191,11 +208,21 @@ KREA2 = FamilyDescription(
     presets=(
         ("✨ Krea 2 Ultra Fast (rank 8, adaptive LR)", _preset(8, adaptive=("2e-4", "4e-4"))),
         ("✨ Krea 2 Standard (rank 32, full model)", _preset(32, epochs=64)),
-        ("✨ Krea 2 Style (rank 16, gentle LR)", _preset(16, adaptive=("5e-5", "2e-4"), epochs=64)),
+        # Style: CAME at a fixed 5e-5, the MOSS-Image Style recipe (Peter, 28 Nov 2026): the style by epoch 20 on a
+        # papercut set; it was Muon with Adaptive LR 5e-5 to 2e-4
+        ("✨ Krea 2 Style (rank 16, 5e-5)", {**_preset(16, lr=5e-5, epochs=64), "OPTIMIZER_TYPE": "came",
+                                           "OPTIMIZER_ARGS": ""}),
         # Slider: hot and short, as Qwen's and the experiment/slider-training branch's Krea 2 Slider (rank 8, 2e-4,
         # 0.5 MP). The loss watch and Adaptive LR are switched off for sliders by the trainer. 20 epochs: a happy/sad
         # prompt slider (16 practice pictures, guidance 2) was right at 20 and had turned +1 into an illustration by 25.
         ("✨ Krea 2 Slider (rank 8, 2e-4)", _preset(8, lr=2e-4, epochs=20, slider=True, mp="0.5")),
+        # Fine-tune: the settings of the B300 / RTX 5090 comparison (8-9 Dec 2026, 2,102 paintings at 1 MP): what
+        # picking Fine-tune sets (Adafactor at a constant 1e-5), 10 rotations, the loss watch off. On a card that holds
+        # the whole model (a B300) a rotation is one epoch; a 32 GB card trains it in two halves, 2 epochs a rotation.
+        ("✨ Krea 2 Fine-tune (1e-5)", {**_preset(4, lr=1e-5, epochs=12, mp="1.0"), "FAMILY_FT": True, "FAMILY_SLIDER": False,
+                                       "OPTIMIZER_TYPE": "adafactor", "OPTIMIZER_ARGS": "", "ADAPTIVE_LR": False,
+                                       "KREA2_LOSS_WATCH": False, "KREA2_PER_IMAGE_LR": False,
+                                       "FAMILY_FT_ROTATIONS": "10", "FAMILY_FT_SAVE_EVERY": "1"}),
     ),
     notes=(
         ("Timesteps: logit-normal with a resolution-dependent shift (mu 0.5 at 256 image tokens to 1.15 at 6400), "

@@ -15,7 +15,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from fizgig.families.driver import Block, BlockGroup, FamilyDriver
+from fizgig.families.driver import Block, BlockGroup, FamilyDriver, picture_losses, prior_base, weighted_loss, with_prior
 from fizgig.flux3 import sampling as S
 
 logger = logging.getLogger(__name__)
@@ -169,14 +169,19 @@ class Flux3Driver(FamilyDriver):
         t = torch.sigmoid(torch.randn(1, generator=generator)).item()
         return min_t + (max_t - min_t) * S.shift(t)
 
-    def _forward(self, dit, xt, t, cond, h, w, refs=None):
+    def _forward(self, dit, xt, t, cond, h, w, refs=None, keep=None):
+        """keep (Background kept, no references): the image-token indices to run - the others are left out, each kept
+        token with its own position id - and the result is those tokens' rows."""
         device = xt.device
         ref = None
         if refs:              # as sampling.sample: each reference's tokens, its l axis -(1 + i), at time 0
             toks = [S.to_tokens(r.float()).to(device, torch.bfloat16) for r in refs]
             rids = [S.image_ids(r.shape[-2], r.shape[-1], device, ref_index=i) for i, r in enumerate(refs)]
             ref = (torch.cat(toks), torch.cat(rids))
-        packed = S.pack([[S.text_item(cond["tokens"], device), ref, (xt, S.image_ids(h, w, device))]])
+        ids = S.image_ids(h, w, device)
+        if keep is not None:
+            xt, ids = xt[keep], ids[keep]
+        packed = S.pack([[S.text_item(cond["tokens"], device), ref, (xt, ids)]])
         packed.timesteps["image"].fill_(t)
         with torch.autocast("cuda", dtype=torch.bfloat16, enabled=xt.is_cuda):
             if dit.flow_map:   # a distilled DiT predicts the jump to a target time; training uses the Base
@@ -184,14 +189,30 @@ class Flux3Driver(FamilyDriver):
             return dit(packed)
 
     def training_loss(self, dit, latents, cond, generator, *, min_t=0.0, max_t=1.0, refs=None, diff_ref=None,
-                      diff_weight=0.0):
+                      diff_weight=0.0, loss_mask=None, prior=None):
         h, w = latents.shape[-2:]
         x0 = S.to_tokens(latents.float())
         noise = torch.randn(x0.shape, generator=generator).to(latents.device)
         t = self._sample_t(generator, min_t, max_t)
         xt = (1 - t) * x0 + t * noise
+        from fizgig.families import thinning
+        frac = thinning.wanted(self, loss_mask, refs, diff_ref, latents.shape[0] if latents.dim() == 4 else 1)
+        if frac is not None:                                       # Background kept: part of the background left out
+            lm = loss_mask.float().to(x0.device)
+            keep = thinning.kept_tokens(self, logger, lm if lm.dim() == 4 else lm[None], 1,
+                                        int(S.text_item(cond["tokens"], x0.device)[0].shape[0]), generator, frac)
+            if keep is not None:
+                tgt, mwk = (noise - x0)[keep], S.to_tokens(lm).mean(dim=-1)[keep]
+                base = prior_base(prior, loss_mask, lambda: self._forward(dit, xt, t, cond, h, w, keep=keep).float())
+                pred = self._forward(dit, xt, t, cond, h, w, keep=keep).float()
+                loss = weighted_loss((pred - tgt).pow(2).mean(dim=-1), None, mwk)
+                if base is not None:
+                    loss = with_prior(loss, prior, base, (pred - base).pow(2).mean(dim=-1), mwk, None)
+                return loss, {"t": t}
+        base = prior_base(prior, loss_mask, lambda: self._forward(dit, xt, t, cond, h, w, refs=refs))
         pred = self._forward(dit, xt, t, cond, h, w, refs=refs)
         target = noise - x0
+        wgt = None
         if diff_ref is not None and diff_weight > 0.0:
             # image-pair sliders (Krea 2's weighting, on Flux 3's tokens): each token's error weighted by how much the
             # two poles differ there, so the slider learns what changes between them, not what they share
@@ -202,8 +223,47 @@ class Flux3Driver(FamilyDriver):
             wgt = wgt / wgt.mean().clamp_min(1e-8)
             if float(dm) <= 1e-6:
                 wgt = torch.ones_like(wgt)                      # identical pair: uniform, never all-zero
-            return ((pred.float() - target).pow(2).mean(dim=-1) * wgt).mean(), {"t": t}
-        return F.mse_loss(pred.float(), target), {"t": t}
+        mw = None if loss_mask is None else S.to_tokens(loss_mask.float().to(x0.device)).mean(dim=-1)   # (h * w,)
+        if wgt is None and mw is None:
+            return F.mse_loss(pred.float(), target), {"t": t}
+        loss = weighted_loss((pred.float() - target).pow(2).mean(dim=-1), wgt, mw)
+        if base is not None:
+            loss = with_prior(loss, prior, base, (pred.float() - base).pow(2).mean(dim=-1), mw, wgt)
+        return loss, {"t": t}
+
+    def stack_conds(self, conds):
+        """Captions of any length batch as they are: the DiT packs each picture as its own sample (its own text,
+        image and attention bounds), so nothing is padded."""
+        return {"items": conds}
+
+    def training_loss_batch(self, dit, latents, cond, generator, *, min_t=0.0, max_t=1.0, loss_mask=None):
+        """Batch Size above 1: each picture's noise and t drawn as training_loss draws them, picture by picture, then
+        one forward over the pictures packed as samples (each its own text, image and timestep). The loss is the
+        pictures' mean: a mask weighs each picture's tokens on their own."""
+        h, w = latents.shape[-2:]
+        device = latents.device
+        n = latents.shape[0]
+        x0s, xts, ts = [], [], []
+        for i in range(n):
+            x0 = S.to_tokens(latents[i].float())
+            noise = torch.randn(x0.shape, generator=generator).to(device)
+            t = self._sample_t(generator, min_t, max_t)
+            x0s.append(x0)
+            xts.append((1 - t) * x0 + t * noise)
+            ts.append((t, noise))
+        packed = S.pack([[S.text_item(c["tokens"], device), None, (xt, S.image_ids(h, w, device))]
+                         for c, xt in zip(cond["items"], xts)])
+        for (a, b), (t, _) in zip(packed.mode_indices["image"], ts):
+            packed.timesteps["image"][a:b] = t
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=latents.is_cuda):
+            if dit.flow_map:
+                raise RuntimeError("Flux 3 trains on the Base checkpoint, not the distilled one")
+            pred = dit(packed)
+        target = torch.cat([noise - x0 for x0, (_, noise) in zip(x0s, ts)])
+        mw = None if loss_mask is None else \
+            torch.stack([S.to_tokens(loss_mask[i].float().to(device)).mean(dim=-1) for i in range(n)])
+        per = picture_losses((pred.float() - target).pow(2).mean(dim=-1).view(n, -1), mw)
+        return per.mean(), {"t": sum(t for t, _ in ts) / n, "per": per, "ts": [float(t) for t, _ in ts]}
 
     def noise_latents(self, latents, generator, *, min_t=0.0, max_t=1.0):
         h, w = latents.shape[-2:]
@@ -211,6 +271,15 @@ class Flux3Driver(FamilyDriver):
         noise = torch.randn(x0.shape, generator=generator).to(latents.device)
         t = self._sample_t(generator, min_t, max_t)
         return {"xt": (1 - t) * x0 + t * noise, "t": t, "hw": (h, w)}
+
+    def map_target(self, latents, state):
+        """The target in predict()'s layout (training maps): noise - x0 on Flux 3's tokens."""
+        return (state["xt"].float() - S.to_tokens(latents.float()).to(state["xt"].device)) / float(state["t"])
+
+    def trigger_text(self, tokenizer, caption):
+        """The encoder's chat template around the caption (training maps' trigger-word map); nothing dropped."""
+        return tokenizer.apply_chat_template([{"role": "user", "content": caption}], tokenize=False,
+                                             add_generation_prompt=True), ""
 
     def predict(self, dit, state, cond):
         h, w = state["hw"]

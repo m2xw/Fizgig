@@ -5,7 +5,7 @@ Two instruments, written into one report:
 * Weights (no model, instant): every module's real update dW = (alpha / rank) * up @ down, through its singular
   values - taken exactly from two QR factorisations and an r x r SVD, never forming dW (a LoKR's are the products of
   its factors' singular values). From them: each block's true size, and how much of the LoRA lives in its top 1, 2,
-  4, 8 ... directions - what a Fast SVD extract to that rank keeps.
+  4, 8 ... directions - what an Extract to that rank keeps.
 
 * Rendering (the workbench engine, a few minutes): the LoRA on fixed seeds whole, off, with each group of
   neighbouring blocks ALONE and with each group LEFT OUT (and, in the thorough pass, each single block left out).
@@ -88,7 +88,8 @@ def weight_stats(desc, lora_path):
 # ---- rendering --------------------------------------------------------------------------------------------------
 def _small(img, side=128):
     from PIL import Image
-    return np.asarray(img.convert("RGB").resize((side, side), Image.LANCZOS), dtype=np.float32) / 255.0
+    from fizgig.utils.image import flatten
+    return np.asarray(flatten(img).resize((side, side), Image.LANCZOS), dtype=np.float32) / 255.0
 
 
 def _dist(a, b):
@@ -98,7 +99,8 @@ def _dist(a, b):
 
 def _thumb(img, side=220):
     from PIL import Image
-    im = img.convert("RGB")
+    from fizgig.utils.image import flatten
+    im = flatten(img)
     im.thumbnail((side, side), Image.LANCZOS)
     buf = io.BytesIO()
     im.save(buf, "JPEG", quality=82)
@@ -170,7 +172,7 @@ def run_ablation(engine, *, prompt, class_prompt="", seeds=(1,), width=768, heig
 
     res = {"blocks": ablation_order(engine), "windows": windows(engine), "conds": [(c, l) for c, l, _ in conds],
            "seeds": list(seeds), "size": [width, height], "prompt": prompt, "class_prompt": class_prompt,
-           "thumbs": {}, "pics": {}, "scores": {}}
+           "thumbs": {}, "pics": {}, "scores": {}, "photos": base is not None}
     state = engine.default_state(width, height)
     # exact attention for a measurement: comfy-kitchen's INT8 kernel (~1.6% per call) would ride on every score
     _i8a_was = getattr(engine, "int8_attention", False)
@@ -258,23 +260,6 @@ def verdicts(abl):
         else:
             out[w] = ("minor", "Minor on its own")
     return out
-
-
-def repair_settings(abl, down=0.5):
-    """What the profile suggests for Repair Studio: ({block id: (enabled, strength)}, [notes]). Groups that give
-    more bleed than likeness are turned down to `down`; groups with little effect are switched off; every other
-    block stays as trained."""
-    vd = verdicts(abl)
-    blocks, notes = {}, []
-    for w, label, bs in abl["windows"]:
-        tag = vd[w][0]
-        if tag == "bleed":
-            blocks.update({b: (True, down) for b in bs})
-            notes.append(f"{label} at {down:g} (more bleed than likeness)")
-        elif tag == "quiet":
-            blocks.update({b: (False, 1.0) for b in bs})
-            notes.append(f"{label} off (little effect)")
-    return blocks, notes
 
 
 # ---- report -----------------------------------------------------------------------------------------------------
@@ -402,17 +387,17 @@ def write_report(desc, lora_path, stats, abl, output_html, labels):
         if abl["gain"].get("class") is not None and abl["gain"]["class"] > 0.15 and not bleeders:
             sug.append("This LoRA bleeds, and the bleed sits in the same blocks as the likeness, so no block "
                        "setting removes one without the other. Training changes are the fix (captions that name "
-                       "the person only by the trigger, or a regularisation set).")
+                       "the subject only by the trigger, or a regularisation set).")
         quiet = [w for w in wl if vd[w][0] == "quiet"]
         if quiet:
             sug.append(", ".join(f"<b>{_html.escape(wl[w])}</b>" for w in quiet) + " barely change the picture: "
                        "switching them off in Repair Studio gives a smaller file that looks the same.")
         if bleeders or quiet:
-            sug.append("<b>Open in Repair Studio</b> on the Profiler tab loads the LoRA with these settings on the "
-                       "sliders, side by side with the original, ready to save as a new file.")
+            sug.append("To act on this, load the LoRA in Studio, turn those blocks down while you watch the "
+                       "preview beside the original, and save it as a new file.")
     if rf[0.95] < stats["max_rank"]:
         sug.append(f"95% of this LoRA's change fits in rank <b>{rf[0.95]}</b> (99% in rank {rf[0.99]}): "
-                   "Extract → Fast SVD at that rank gives a smaller file with almost nothing lost.")
+                   "Extract at that rank (type it in Target rank) gives a smaller file with almost nothing lost.")
     if sug:
         parts.append('<div class="card"><h2>What to do with it</h2><ul style="margin:6px 0 0;padding-left:18px;'
                      'line-height:1.7">' + "".join(f"<li>{s}</li>" for s in sug) + "</ul></div>")
@@ -431,12 +416,21 @@ def write_report(desc, lora_path, stats, abl, output_html, labels):
                          f'<b>Only {_html.escape(l)}</b>'
                          + _metric_rows(trig[w]["change"], trig[w]["score"], cls.get(w, {}).get("score"), "alone")
                          + f'<div class="note" style="margin-top:6px">{_html.escape(text)}</div></div>')
+        # likeness rows show only where a group has a face score (block_profile's faces test): the explanations follow
+        faced = any(trig.get(w, {}).get("score") is not None for w, _, _ in abl["windows"])
+        photos = bool(abl.get("photos"))                                # subject photos were given
+        why = ("No face was found in the renders" if abl["gain"].get("trigger") is None else    # faces, little gain
+               "The LoRA barely moves the faces toward your subject photos")
         parts.append('<div class="card"><h2>Each group of blocks on its own</h2><p class="lead">Each picture is '
-                     "the LoRA with <b>only this group switched on</b>. The percentages are shares of what the whole "
+                     "the LoRA with <b>only this group switched on</b>. " + (
+                     "The percentages are shares of what the whole "
                      "LoRA does: <i>Gives 43% of the likeness</i> means these blocks alone get the face 43% of the way "
                      "to the whole LoRA's likeness; <i>Gives 31% of the bleed</i> means they alone make a prompt "
                      "without the trigger 31% as like your subject as the whole LoRA does. This section shows where "
-                     "likeness and bleed come from.</p>"
+                     "likeness and bleed come from." if faced else
+                     "<i>Changes the picture by 40%</i> means these blocks alone move the picture 40% as far as the "
+                     "whole LoRA does." + (f" {why}, so likeness and bleed aren't shown."
+                     if photos else " Add subject photos (a person LoRA) to also see likeness and bleed.")) + "</p>"
                      f'<div class="grid">{"".join(head + cells)}</div></div>')
         cells = []
         for w, l, bs in abl["windows"]:
@@ -446,10 +440,12 @@ def write_report(desc, lora_path, stats, abl, output_html, labels):
                                         "lost")
                          + "</div>")
         parts.append('<div class="card"><h2>Each group left out</h2><p class="lead">Each picture is the whole LoRA '
-                     "with <b>this group switched off</b> and everything else on, compared with the whole LoRA. "
+                     "with <b>this group switched off</b> and everything else on, compared with the whole LoRA. " + (
                      "<i>Likeness drops by 19%</i> means the face loses 19% of what the LoRA added; <i>Bleed drops "
                      "by 24%</i> means a prompt without the trigger looks 24% less like your subject (the good "
-                     "direction); <i>about the same</i> means the other blocks make up for this group.</p>"
+                     "direction); <i>about the same</i> means the other blocks make up for this group." if faced else
+                     "<i>Picture changes by 19%</i> means leaving this group out moves the picture by 19% of the "
+                     "change the whole LoRA makes; a small change means the other blocks make up for it.") + "</p>"
                      f'<div class="grid">{"".join(cells)}</div></div>')
         offs = [c for c, _ in abl["conds"] if c.startswith("off:")]
         if offs:
@@ -462,8 +458,9 @@ def write_report(desc, lora_path, stats, abl, output_html, labels):
                              + _metric_rows(d.get("change"), d.get("score"), lc.get(c, {}).get("score"), "lost")
                              + "</div>")
             parts.append('<div class="card"><h2>Each block left out</h2><p class="lead">As above, one block at a '
-                         "time: the whole LoRA with just this block switched off. Likeness often barely moves here, "
-                         f'because the neighbouring blocks make up for any single one.</p><div class="grid">{"".join(cells)}'
+                         "time: the whole LoRA with just this block switched off. "
+                         + ("Likeness often barely moves here, " if faced else "The picture often barely changes here, ")
+                         + f'because the neighbouring blocks make up for any single one.</p><div class="grid">{"".join(cells)}'
                          "</div></div>")
         if has_cls:
             cc = [f'<div class="cell">{_img(th["class"]["none"])}<b>Base model</b></div>',
@@ -474,13 +471,17 @@ def write_report(desc, lora_path, stats, abl, output_html, labels):
                    f'{_metric_rows(None, None, cls[w]["score"], "alone")}</div>' for w in top]
             parts.append(f'<div class="card"><h2>Bleed check: “{_html.escape(abl["class_prompt"])}”</h2>'
                          '<p class="lead">This prompt has no trigger word, so with the LoRA loaded it should still '
-                         "look like the base model's picture. Any drift toward your subject is bleed. After the base "
+                         "look like the base model's picture. Any drift toward what the LoRA learned (your subject's "
+                         "face, its style) is bleed. After the base "
                          "model and the whole LoRA come the groups that cause the most bleed on their own (only that "
                          f'group switched on).</p><div class="grid">{"".join(cc)}</div></div>')
         parts.append(f'<div class="note" style="margin:-6px 0 18px 4px">Prompt: {_html.escape(abl["prompt"])} · '
-                     f'{len(abl["seeds"])} seed(s) · {abl["size"][0]}×{abl["size"][1]}. Likeness and bleed are measured by '
-                     f"face recognition ({_html.escape(str(abl.get('embedder') or 'ArcFace'))}) against your subject "
-                     "photos. Groups overlap in what they do, so "
+                     f'{len(abl["seeds"])} seed(s) · {abl["size"][0]}×{abl["size"][1]}. '
+                     + (f"Likeness and bleed are measured by face recognition "
+                        f"({_html.escape(str(abl.get('embedder') or 'ArcFace'))}) against your subject photos. "
+                        if faced else f"{why}, so only picture change is measured. "
+                        if photos else "No subject photos, so only picture change is measured. ")
+                     + "Groups overlap in what they do, so "
                      "the percentages don't add up to 100%; anything under 10% either way is within "
                      "seed-to-seed noise.</div>")
 
@@ -494,7 +495,7 @@ def write_report(desc, lora_path, stats, abl, output_html, labels):
         rows.append(f"<tr><td>{_html.escape(lab(b))}</td>" + "".join(f"<td>{_pct(rv.get(k))}</td>" for k in ks) + "</tr>")
     parts.append(f'<div class="card"><h2>How much rank this LoRA uses</h2><p class="lead">The share of the LoRA\'s '
                  "change kept when it is cut to each rank: its real update, alpha included, through its singular "
-                 "values. This is exactly what Extract → Fast SVD keeps at that rank.</p>"
+                 "values. This is exactly what Extract keeps at that rank.</p>"
                  f'<table><tr><th></th>{head}</tr>{whole}</table><details><summary class="note" style="cursor:pointer">'
                  f'Every block</summary><table><tr><th></th>{head}</tr>{"".join(rows)}</table></details></div>')
 

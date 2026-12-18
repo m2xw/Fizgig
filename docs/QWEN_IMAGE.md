@@ -19,13 +19,13 @@ Fizgig's adapter is trained at a higher resolution than the existing Qwen 2.1 tr
 
 Qwen renders very sharp images. A LoRA pulls fine detail such as skin texture toward your dataset, so a long run on softer photos trades Qwen's sharpness for theirs. Training faster keeps more of it, and in our testing **0.5 MP is the sweet spot**: quicker than 1 MP, and it keeps more sharpness than 0.25 MP.
 
-All three presets train at 0.5 MP with adamw8bit, EMA 0.98 and the training adapter, for 30 epochs with every epoch saved:
+All three presets train at 0.5 MP with Muon (Style with CAME), EMA 0.98 and the training adapter, for 30 epochs with every epoch saved:
 
 | Preset | Rank | Learning rate | For |
 |---|---|---|---|
 | **Qwen 2.1 Fast** (default) | 8 | Adaptive LR 2e-4 to 4e-4 | Most subjects. The quickest to likeness in our tests, and the best at holding skin detail. |
 | **Qwen 2.1 Standard** | 16 | Adaptive LR 1e-4 to 2e-4 | Bigger or mixed datasets. Rank 16 at Fast's rates overtrains. |
-| **Qwen 2.1 Style** | 16 | Flat 1.5e-4 | Styles. Adaptive LR climbs on style datasets, which is where styles overbake. |
+| **Qwen 2.1 Style** | 16 | Flat 5e-5, CAME | Styles. Adaptive LR climbs on style datasets, which is where styles overbake. |
 
 If a later epoch looks softer than you'd like, an earlier one is often the better pick; scrub them in LoRA Royale.
 
@@ -61,6 +61,14 @@ The text encoder only encodes, and loads in 8-bit below about 20 GB free (about 
 Training previews render with the **Turbo LoRA** at strength 1, **8 steps, CFG 1** (both set in Preferences; the download button fetches them). Ticking **Use the Turbo model for samples** on the Samples tab renders them on the Turbo DiT instead, with the model being trained parked beside it. Without the Turbo LoRA they render on the plain model at **25 steps, CFG 3**. The training adapter is off for previews; a Context LoRA stays on.
 
 Repair Studio and LoRA Royale preview on the Turbo DiT (8 steps, CFG 1) when it's set; without it they follow the Samples tab.
+
+## Transparent pictures
+
+Qwen Image 2.1's VAE has an alpha channel, so it can learn and draw see-through pictures: stickers, cut-outs, logos, subjects on a transparent background.
+
+- **Training:** a PNG with transparency trains with its alpha. Pictures that are fully opaque train as before, so a folder can mix both. Image Prep keeps the alpha when it resizes or crops. Every other model trains a transparent PNG laid on white, as the captioner sees it.
+- **Captions:** use the model's own wording for transparent pictures, on either side of what's in the picture: `This is an RGBA image with transparency. A red fox sticker. The image has alpha channel and the background is transparent.` Write your sample prompts the same way.
+- **Previews:** a preview the model draws with transparency is saved as a PNG with its alpha. Fizgig shows it on a checkerboard in the gallery, the lightbox, Studio and LoRA Royale, and in ComfyUI the same file keeps its transparency.
 
 ## Edit LoRAs
 
@@ -107,10 +115,11 @@ Frame each pair the same way. Handheld shots from the same spot are fine; what m
 1. **What the picture is:** the start of the prompt. Each end's words are added after it with a space, so end it with a comma if you want one.
 2. **The +1 end adds** and **The -1 end adds:** e.g. "happy" and "sad".
 3. **Push strength:** how hard the two ends are pushed apart. 2 is a good start (values 2 to 9 tested); higher gives a stronger dial but can change more than the one thing you asked for.
+4. **Leave these alone** (optional): prompts the dial must not change, one a line. A LoRA doesn't know which prompt it's under, so a hair-length dial learned on women also lengthens men's hair; "a close-up photo of a man with short hair" here keeps men as they are. Each step checks one of them in turn (a step takes about half as long again), and the previews show the first one at -1 / 0 / +1 beside the dial, so you can see it stay put. **How firmly** (default 1) sets how much that counts against the dial: higher holds them tighter but can weaken the dial.
 
 Describe one person in the first line ("a close-up photo of a young woman with short dark hair,") and the dial changes her expression and keeps her the same. Keep it general ("a close-up photo of a person who is") and each practice picture shows a different person, so the dial learns only the change and works on anyone. Words like "sad" can bring more than a face (grey light, rain); if the whole scene changes, try a narrower word such as "unsmiling".
 
-**Steer it while it trains:** pushing one thing tends to drag others along (a "details" slider drifting toward realism, say). While a slider from prompts trains, the Training tab's **Slider prompts** panel has its three lines and the push strength: change them and press **Apply at the next epoch**, and it trains on toward the new ends from where it has got to, with no restart. A new "What the picture is" line renders new practice pictures first. A Pause and Resume keeps the latest, and the saved LoRA records every change and the epoch it came in.
+**Steer it while it trains:** pushing one thing tends to drag others along (a "details" slider drifting toward realism, say). While a slider from prompts trains, the Training tab's **Slider prompts** panel has its three lines, the push strength and the prompts to leave alone: change them and press **Apply at the next epoch**, and it trains on toward the new ends from where it has got to, with no restart. A new "What the picture is" line renders new practice pictures first. A Pause and Resume keeps the latest, and the saved LoRA records every change and the epoch it came in.
 
 **Previews** are strips of three pictures on one seed, at strength -1, 0 and +1. They use the slider's own prompt (the shared caption, or the "What the picture is" line, the latest one if you change it while it trains); the Samples tab sets the seed, size and steps.
 

@@ -7,6 +7,7 @@ writes the log, so it never has charts."""
 
 import json
 import os
+import re
 
 LOG = os.path.join("loss_log", "per_image_loss.jsonl")
 REPORT = os.path.join("loss_log", "problem_images.json")
@@ -92,13 +93,60 @@ def caption_state(output_dir):
     return queued, applied
 
 
-def read_caption(folder, key, ext):
-    p = os.path.join(folder or "", os.path.basename(key) + ext)
+def _where(run, key):
+    """(folder, name in it) of a training key, from the run as it is on this machine (a run moved here or back has
+    its own paths): a sub-folder's key ("outfits/red/a") is a path inside the run's training folder, another
+    subject's ("s2:a") is that subject's folder in the run's settings."""
+    key, image_folder = str(key), run.get("image_folder") or ""
+    m = re.match(r"mp(\d+):(.*)$", key)
+    if m:                                  # Fizgig LoRA Isolation's composites of subject n: built in the cache
+        from fizgig.families import launch
+        from fizgig.families.form import CONCEPT_ROWS
+        from fizgig.web.server import load_prefs, pref_path
+        n = int(m.group(1))
+        if n == 1:
+            folder = image_folder
+        else:
+            rows = CONCEPT_ROWS[n - 2:n - 1] if n >= 2 else ()
+            folder = str((run.get("values") or {}).get(rows[0][0]) or "") if rows else ""
+        if not folder:
+            return "", m.group(2)
+        root = pref_path(load_prefs(), "cache_dir")
+        return (launch.cache_dir_for(root, folder) if root else folder.rstrip("/\\")) + "-multiperson", m.group(2)
+    m = re.match(r"s(\d+):(.*)$", key)
+    if m:
+        from fizgig.families.form import CONCEPT_ROWS
+        n = int(m.group(1))
+        rows = CONCEPT_ROWS[n - 2:n - 1] if n >= 2 else ()
+        d = str((run.get("values") or {}).get(rows[0][0]) or "") if rows else ""
+        return d, m.group(2)
+    rel, _, name = key.rpartition("/")
+    if rel == "fizgig_detail_crops":       # a detail crop (one key for every size): the size the run trains at
+        from fizgig.dataset import detail_crops
+        try:
+            mp = float(str((run.get("values") or {}).get("DATASET_MEGAPIXELS") or "0").split(" ")[0])
+        except ValueError:
+            mp = 0.0
+        return (detail_crops.size_dir(image_folder, mp) if mp > 0 else ""), name
+    return (os.path.join(image_folder, *rel.split("/")) if rel else image_folder), name
+
+
+def read_caption(run, key, ext):
+    folder, name = _where(run, key)
+    p = os.path.join(folder or "", name + ext)
     try:
         from fizgig.web.captions import read_text
         return read_text(p).strip(), True                 # a BOM dropped, Windows-1252 and UTF-16 read right
     except OSError:
         return "", os.path.isdir(folder or "")
+
+
+def caption_before(run, key, now):
+    """The caption this picture had before auto-recaption replaced it (#244), while its file still holds the caption
+    auto-recaption wrote; None otherwise (families/loss_watch.keep_before)."""
+    from fizgig.families.loss_watch import caption_before as before
+    folder, name = _where(run, str(key))
+    return before(folder, name, now) if folder else None
 
 
 def save_caption(run, key, caption, ext):
@@ -108,53 +156,111 @@ def save_caption(run, key, caption, ext):
     caption = str(caption or "").strip()
     if not caption:
         raise ValueError("The caption is empty - not saved.")
-    key = os.path.basename(str(key))
-    folder = run.get("image_folder") or ""
+    key = str(key)
+    folder, name = _where(run, key)
     wrote, queued = False, False
     if os.path.isdir(folder):
-        p = os.path.join(folder, key + ext)
+        p = os.path.join(folder, name + ext)
         tmp = p + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             f.write(caption)
         os.replace(tmp, p)
         wrote = True
     if run.get("result") in ("running", "paused") and run.get("output_dir"):
-        d = os.path.join(run["output_dir"], "loss_log")
-        os.makedirs(d, exist_ok=True)
-        q = os.path.join(d, "caption_updates.json")
-        updates = {}
-        if os.path.exists(q):
-            try:
-                with open(q, encoding="utf-8") as f:
-                    updates = json.load(f)
-            except (OSError, ValueError):
-                # other edits are waiting in a file we can't read: writing just this one would lose them
-                raise ValueError("The trainer's caption queue couldn't be read - not overwriting it. Try again in a "
-                                 "moment.")
-            if not isinstance(updates, dict):
-                updates = {}
-        updates[key] = caption
-        with open(q + ".tmp", "w", encoding="utf-8") as f:
-            json.dump(updates, f, indent=2)
-        os.replace(q + ".tmp", q)                    # atomic: the trainer never reads half a file
+        queue_caption(run, key, caption)
         queued = True
     if not wrote and not queued:
         raise ValueError("The run's training folder isn't there any more - nothing saved.")
     return {"wrote": wrote, "queued": queued}
 
 
-def image_paths(folder, keys):
-    """{key: picture path} - a key is the picture's name without its extension, in the run's training folder."""
-    out = {}
-    try:
-        names = os.listdir(folder or "")
-    except OSError:
-        return out
-    want = set(keys)
-    for n in names:
-        stem, ext = os.path.splitext(n)
-        if ext.lower() in _IMAGES and stem in want and stem not in out:
-            out[stem] = os.path.join(folder, n)
+def queue_caption(run, key, caption):
+    """A caption edit queued for a running (or paused) run: the trainer re-encodes it at the next epoch boundary and
+    restarts that picture's loss history (families/loss_watch.py)."""
+    d = os.path.join(run["output_dir"], "loss_log")
+    os.makedirs(d, exist_ok=True)
+    q = os.path.join(d, "caption_updates.json")
+    updates = {}
+    if os.path.exists(q):
+        try:
+            with open(q, encoding="utf-8") as f:
+                updates = json.load(f)
+        except (OSError, ValueError):
+            # other edits are waiting in a file we can't read: writing just this one would lose them
+            raise ValueError("The trainer's caption queue couldn't be read - not overwriting it. Try again in a "
+                             "moment.")
+        if not isinstance(updates, dict):
+            updates = {}
+    updates[str(key)] = str(caption).strip()
+    with open(q + ".tmp", "w", encoding="utf-8") as f:
+        json.dump(updates, f, indent=2)
+    os.replace(q + ".tmp", q)                    # atomic: the trainer never reads half a file
+
+
+def _same(a, b):
+    return bool(a) and bool(b) and os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
+
+
+def folder_key(run, folder, name):
+    """The training key of a picture the Captions tab shows (its folder, its file name), in this run - the run's
+    training folder ("a") or one of its detail crop folders ("fizgig_detail_crops/a") - or None when the run doesn't
+    train that folder."""
+    stem = os.path.splitext(os.path.basename(str(name)))[0]
+    image_folder = run.get("image_folder") or ""
+    if _same(folder, image_folder):
+        return stem
+    parent = os.path.dirname(os.path.abspath(folder or "."))
+    if os.path.basename(parent) == "fizgig_detail_crops" and _same(os.path.dirname(parent), image_folder):
+        return f"fizgig_detail_crops/{stem}"
+    return None
+
+
+def live_run_on(runs, folder):
+    """The run training (or paused) on this folder, the newest, or None."""
+    live = [r for r in runs if r.get("result") in ("running", "paused") and r.get("output_dir")
+            and folder_key(r, folder, "x") is not None]
+    return max(live, key=lambda r: float(r.get("started_at") or 0)) if live else None
+
+
+def folder_verdicts(runs, folder, has_watch):
+    """The loss watch's verdicts for the pictures the Captions tab shows in this folder: from the run training on it,
+    else the newest run on it with a loss log. {"run": {id, lora, live, epoch}, "items": {key: {verdict, multiplier,
+    queued, recent}}} (key: the file's stem, or fizgig_detail_crops/<stem> for a detail crop), or None."""
+    owners = owner_runs(runs)
+    cands = [r for r in runs if owners.get(r.get("id")) and has_watch(r) and folder_key(r, folder, "x") is not None]
+    if not cands:
+        return None
+    run = max(cands, key=lambda r: (r.get("result") in ("running", "paused"), float(r.get("started_at") or 0)))
+    res = residuals(run.get("output_dir"))
+    if not res:
+        return None
+    queued, _applied = caption_state(run.get("output_dir"))
+    items = {}
+    for im in res["images"]:
+        k = im["key"]
+        if ":" in k or ("/" in k and not k.startswith("fizgig_detail_crops/")):
+            continue                     # another subject's or a sub-folder's picture: not on this folder's tab
+        items[k] = {"verdict": im.get("verdict"), "multiplier": im.get("multiplier"), "queued": k in queued,
+                    "recent": im.get("recent")}
+    return {"run": {"id": run.get("id"), "lora": run.get("lora"), "live": run.get("result") in ("running", "paused"),
+                    "epoch": (res.get("report") or {}).get("epoch")}, "items": items}
+
+
+def image_paths(run, keys):
+    """{key: picture path} - a key is its folder's prefix + the picture's name without its extension."""
+    out, by = {}, {}
+    for k in keys:
+        folder, name = _where(run, k)
+        by.setdefault(folder, {})[name] = k
+    for folder, want in by.items():
+        try:
+            names = os.listdir(folder or "")
+        except OSError:
+            continue
+        for n in names:
+            stem, ext = os.path.splitext(n)
+            if ext.lower() in _IMAGES and stem in want and want[stem] not in out:
+                out[want[stem]] = os.path.join(folder, n)
     return out
 
 

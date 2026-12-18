@@ -20,7 +20,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from fizgig.families.driver import FamilyDriver
+from fizgig.families.driver import FamilyDriver, picture_losses, prior_base, weighted_loss, with_prior
 
 DTYPE = torch.bfloat16
 HELPER = "circlestone-labs/Anima-Base-v1.0-Diffusers"   # tokenizers + the Qwen3 config (helper_files)
@@ -53,9 +53,32 @@ def _strip(key):
     return key
 
 
+def block_count(keys):
+    """The DiT's block count from its weight names (blocks.N.* after _strip): 28 for Anima, 40 for Anima 2.9B."""
+    ids = {int(k.split(".")[1]) for k in keys if k.startswith("blocks.") and k.split(".")[1].isdigit()}
+    return max(ids) + 1 if ids else 0
+
+
 def _batched(key, v):
     """qwen (Lq, 1024) -> (1, Lq, 1024); t5_ids (Lt,) -> (1, Lt)."""
     return v if v.dim() == (3 if key == "qwen" else 2) else v[None]
+
+
+def _t5_tokenizer():
+    """The T5 vocabulary straight from its tokenizer.json (its post-processor appends </s>): the repo's
+    tokenizer_config.json is written by a newer transformers than Fizgig pins and does not load in it."""
+    from transformers import PreTrainedTokenizerFast
+    from fizgig.utils.hf_cache import cached_file
+    return PreTrainedTokenizerFast(tokenizer_file=cached_file(HELPER, "t5_tokenizer/tokenizer.json"),
+                                   eos_token="</s>", pad_token="<pad>", unk_token="<unk>")
+
+
+def _tokenizers():
+    """(Qwen tokenizer, T5 tokenizer) from the cached helper files (the model download fetches them), the Hub only
+    when they aren't cached: a plain from_pretrained asks the Hub on every load, so caching needed the internet (#397)."""
+    from transformers import AutoTokenizer
+    from fizgig.utils.hf_cache import from_pretrained_cache_first
+    return from_pretrained_cache_first(AutoTokenizer, HELPER, subfolder="tokenizer"), _t5_tokenizer()
 
 
 class _TextEncoder:
@@ -63,13 +86,8 @@ class _TextEncoder:
 
     def __init__(self, path, device):
         from safetensors.torch import load_file
-        from huggingface_hub import hf_hub_download
-        from transformers import AutoTokenizer, PreTrainedTokenizerFast, Qwen3Config, Qwen3Model
-        self.tok = AutoTokenizer.from_pretrained(HELPER, subfolder="tokenizer")
-        # the T5 vocabulary straight from its tokenizer.json (its post-processor appends </s>): the repo's
-        # tokenizer_config.json is written by a newer transformers than Fizgig pins and does not load in it
-        self.t5 = PreTrainedTokenizerFast(tokenizer_file=hf_hub_download(HELPER, "t5_tokenizer/tokenizer.json"),
-                                          eos_token="</s>", pad_token="<pad>", unk_token="<unk>")
+        from transformers import Qwen3Config, Qwen3Model
+        self.tok, self.t5 = _tokenizers()
         model = Qwen3Model(Qwen3Config(**QWEN3_06B))
         sd = {k[len("model."):] if k.startswith("model.") else k: v for k, v in load_file(path).items()}
         missing, unexpected = model.load_state_dict(sd, strict=False)
@@ -103,9 +121,16 @@ class AnimaDriver(FamilyDriver):
         from accelerate import init_empty_weights
         from safetensors.torch import load_file
         from fizgig.anima.model import Anima
-        with init_empty_weights():
-            dit = Anima(**DIT_CONFIG)
         sd = {_strip(k): v.to(DTYPE) for k, v in load_file(path).items()}
+        n = block_count(sd)
+        want = self.description.n_blocks
+        if n != want:
+            # Anima Base is 28 blocks, Anima 2.9B 40: the other family's file would train misnamed blocks
+            other = {28: "Anima", 40: "Anima 2.9B"}.get(n)
+            raise RuntimeError(f"this DiT file has {n} blocks; {self.description.display_name} has {want}"
+                               + (f" - it is {other}: pick {other} on the Training tab" if other else ""))
+        with init_empty_weights():
+            dit = Anima(**{**DIT_CONFIG, "num_blocks": n})
         missing, unexpected = dit.load_state_dict(sd, strict=False, assign=True)
         missing = [k for k in missing if not any(b in k for b in ("seq", "dim_spatial_range", "dim_temporal_range",
                                                                   "inv_freq"))]
@@ -159,9 +184,42 @@ class AnimaDriver(FamilyDriver):
         mask = torch.zeros(x.shape[0], 1, x.shape[-2], x.shape[-1], device=x.device, dtype=DTYPE)
         return dit.forward_mini_train_dit(x.to(DTYPE), t.to(x.device, DTYPE)[:, None], ctx, padding_mask=mask)
 
+    @staticmethod
+    def _rows(x, p):
+        """(1, C, 1, H, W) -> (tokens, p * p, C): each patch's latent positions, in the DiT's own token order and
+        layout (model.unpatchify)."""
+        _, c, _, h, w = x.shape
+        return x[0, :, 0].view(c, h // p, p, w // p, p).permute(1, 3, 2, 4, 0).reshape(-1, p * p, c)
+
+    def _kept_loss(self, dit, xt, target, t, cond, mw, prior, frac, generator):
+        """training_loss with part of the background left out (Background kept, families/thinning.py): the kept
+        tokens' prediction against their own target, latent position by latent position, under their own mask weights
+        - the ordinary masked loss when every token is kept. None when nothing would be left out this step."""
+        import logging
+        from fizgig.families import thinning
+        p = dit.patch_spatial
+        keep = thinning.kept_tokens(self, logging.getLogger(__name__), mw, p, CONTEXT_LEN, generator, frac)
+        if keep is None:
+            return None
+        tgt = self._rows(target, p)[keep]                                                # (k, p * p, C)
+        w = self._rows(mw[:, :, None], p)[keep][..., 0].reshape(1, -1)                   # (1, k * p * p)
+        ctx = self._context(dit, cond, xt.device)
+        pad = torch.zeros(1, 1, xt.shape[-2], xt.shape[-1], device=xt.device, dtype=DTYPE)
+
+        def run():
+            rows = dit.forward_mini_train_dit(xt.to(DTYPE), t.to(xt.device, DTYPE)[:, None], ctx, padding_mask=pad,
+                                              token_keep=keep)
+            return rows.float().reshape(-1, p * p, tgt.shape[-1])
+        base = prior_base(prior, mw, run)
+        pred = run()
+        loss = weighted_loss((pred - tgt).pow(2).mean(dim=-1).reshape(1, -1), None, w)
+        if base is not None:
+            loss = with_prior(loss, prior, base, (pred - base).pow(2).mean(dim=-1).reshape(1, -1), w, None)
+        return loss, {"t": float(t.mean())}
+
     # ---- training -------------------------------------------------------------------------------
     def training_loss(self, dit, latents, cond, generator, *, min_t=0.0, max_t=1.0, refs=None, diff_ref=None,
-                      diff_weight=0.0):
+                      diff_weight=0.0, loss_mask=None, prior=None):
         x0 = latents.float()
         if x0.dim() == 4:
             x0 = x0.unsqueeze(2)                                                    # (B, 16, 1, h, w)
@@ -171,7 +229,15 @@ class AnimaDriver(FamilyDriver):
         noise = torch.randn(x0.shape, generator=generator).to(x0.device)
         tb = t.view(-1, 1, 1, 1, 1)
         xt = (1 - tb) * x0 + tb * noise
+        from fizgig.families import thinning
+        frac = thinning.wanted(self, loss_mask, refs, diff_ref, n)
+        if frac is not None and x0.shape[2] == 1:                  # Background kept: part of the background left out
+            out = self._kept_loss(dit, xt, noise - x0, t, cond, loss_mask.float().to(x0.device), prior, frac, generator)
+            if out is not None:
+                return out
+        base = prior_base(prior, loss_mask, lambda: self._velocity(dit, xt, t, cond))
         pred = self._velocity(dit, xt, t, cond).float()
+        w = None
         if diff_ref is not None and diff_weight > 0.0:
             # slider pairs: positions where the two poles differ count more (Krea 2's formula, as Qwen and SDXL)
             ref = diff_ref.to(x0.device).float()
@@ -182,9 +248,40 @@ class AnimaDriver(FamilyDriver):
             w = (1.0 - float(diff_weight)) + float(diff_weight) * r
             w = w / w.mean(dim=1, keepdim=True).clamp_min(1e-8)
             w = torch.where(dm > 1e-6, w, torch.ones_like(w))      # identical pair: uniform, never all-zero
-            se = (pred - (noise - x0)).pow(2).mean(dim=1).flatten(1)
-            return (se * w).mean(), {"t": float(t.mean())}
-        return F.mse_loss(pred, noise - x0), {"t": float(t.mean())}
+        mw = None if loss_mask is None else loss_mask.float().to(x0.device).flatten(1)        # (B, h*w), one frame
+        if w is None and mw is None:
+            return F.mse_loss(pred, noise - x0), {"t": float(t.mean())}
+        loss = weighted_loss((pred - (noise - x0)).pow(2).mean(dim=1).flatten(1), w, mw)
+        if base is not None:
+            loss = with_prior(loss, prior, base, (pred - base).pow(2).mean(dim=1).flatten(1), mw, w)
+        return loss, {"t": float(t.mean())}
+
+    def stack_conds(self, conds):
+        """Batch Size above 1: every picture's own caption, kept apart - each goes through the LLM adapter alone and
+        comes out the fixed 512 tokens the DiT takes (_context), so a batch never pads a caption."""
+        return {"items": conds}
+
+    def training_loss_batch(self, dit, latents, cond, generator, *, min_t=0.0, max_t=1.0, loss_mask=None):
+        """Batch Size above 1: each picture's t and noise drawn as training_loss draws them, picture by picture, its
+        context made alone, one DiT call for them all; the MSE (and a mask's per-picture weights) is their mean."""
+        x0 = latents.float()
+        if x0.dim() == 4:
+            x0 = x0.unsqueeze(2)                                                    # (B, 16, 1, h, w)
+        ts, noises = [], []
+        for i in range(x0.shape[0]):
+            t = torch.sigmoid(torch.randn(1, generator=generator))
+            ts.append(min_t + (max_t - min_t) * t)
+            noises.append(torch.randn(x0[i:i + 1].shape, generator=generator))
+        t, noise = torch.cat(ts).to(x0.device), torch.cat(noises).to(x0.device)
+        tb = t.view(-1, 1, 1, 1, 1)
+        xt = (1 - tb) * x0 + tb * noise
+        ctx = torch.cat([self._context(dit, c, x0.device) for c in cond["items"]])
+        mask = torch.zeros(xt.shape[0], 1, xt.shape[-2], xt.shape[-1], device=xt.device, dtype=DTYPE)
+        pred = dit.forward_mini_train_dit(xt.to(DTYPE), t.to(xt.device, DTYPE)[:, None], ctx,
+                                          padding_mask=mask).float()
+        mw = None if loss_mask is None else loss_mask.float().to(x0.device).flatten(1)
+        per = picture_losses((pred - (noise - x0)).pow(2).mean(dim=1).flatten(1), mw)
+        return per.mean(), {"t": float(t.mean()), "per": per, "ts": [float(v) for v in t]}
 
     def noise_latents(self, latents, generator, *, min_t=0.0, max_t=1.0):
         x0 = latents.float()
@@ -195,6 +292,21 @@ class AnimaDriver(FamilyDriver):
         noise = torch.randn(x0.shape, generator=generator).to(x0.device)
         tb = t.view(-1, 1, 1, 1, 1)
         return {"xt": (1 - tb) * x0 + tb * noise, "t": t}
+
+    def map_target(self, latents, state):
+        """The target at this state (training maps): noise - x0, with the frame axis noise_latents adds."""
+        x0 = latents.float()
+        x0 = x0.unsqueeze(2) if x0.dim() == 4 else x0
+        return (state["xt"].float() - x0.to(state["xt"].device)) / state["t"].float().view(-1, 1, 1, 1, 1)
+
+    def trigger_tokenizer(self):
+        """The DiT's text keys are the LLM adapter's T5 tokens of the raw caption, one for one."""
+        if getattr(self, "_t5_fast", None) is None:
+            self._t5_fast = _t5_tokenizer()
+        return self._t5_fast
+
+    def trigger_text(self, tokenizer, caption):
+        return caption, ""                       # the caption as it is: no template
 
     def predict(self, dit, state, cond):
         return self._velocity(dit, state["xt"], state["t"], cond)
@@ -247,8 +359,46 @@ class AnimaDriver(FamilyDriver):
         arr = (pixels[0].float().permute(1, 2, 0).clamp(0, 1) * 255.0).round().byte().cpu().numpy()
         return Image.fromarray(arr)
 
+    # ---- training previews on Anima Turbo (train_preview_checkpoint) ---------------------------------------------
+    _PREVIEW_ROOM_GB = 3.0                # a 1024 px render + the VAE decode beside the preview model
+
+    _TURBO_INT8_GB = 2.1                  # Anima Turbo (4.2 GB in bf16) loaded as INT8
+
+    def park_for_preview(self, dit, device):
+        """Anima has no block swap: the training model stays on the card when Turbo fits beside it at least as INT8
+        (token None), else it waits in system memory for the round ("cpu")."""
+        from fizgig.families import quant
+        if not (torch.cuda.is_available() and torch.device(device).type == "cuda"):
+            return None
+        torch.cuda.empty_cache()
+        if quant.free_vram_gb() >= self._TURBO_INT8_GB + self._PREVIEW_ROOM_GB:
+            return None
+        quant.move(dit, "cpu")
+        torch.cuda.empty_cache()
+        return "cpu"
+
+    def load_preview_checkpoint(self, path, device, int8=False):
+        """Anima Turbo for this preview round: bf16 when it fits beside the training model with room for the render,
+        else INT8 (half the size). Never trained; forward only."""
+        import logging
+        import os
+        from fizgig.families import quant
+        cuda = torch.cuda.is_available() and torch.device(device).type == "cuda"
+        free = quant.free_vram_gb() if cuda else float("inf")
+        size = os.path.getsize(path) / 1024 ** 3
+        precision = "int8" if int8 or free < size + self._PREVIEW_ROOM_GB else "bf16"
+        m, _ = quant.load_base(self, path, device, precision, 0, supports_backward=False)
+        logging.getLogger(__name__).info(f"[sample] Anima Turbo: {precision}"
+                                         + (f" ({free:.1f} GB free)" if cuda else ""))
+        return m.eval().requires_grad_(False), 0
+
+    def unpark_after_preview(self, dit, device, token):
+        if token == "cpu":
+            from fizgig.families import quant
+            quant.move(dit, device)
+
     def ft_spec(self, dit):
-        """Fine-tuning: the 28 blocks' attention and MLP Linears (the NF4 trunk's), in four windows of similar size per
+        """Fine-tuning: every block's attention and MLP Linears (the NF4 trunk's), in four windows of similar size per
         block (self-attention ~17M parameters, cross-attention ~13M, each MLP matrix ~17M). The LLM adapter is never
         trained (the model card: it degrades easily), nor are the modulation layers. The file names every DiT weight
         under "net."; checkpoints keep that layout, so ComfyUI loads them as it loads the base."""
@@ -262,7 +412,7 @@ class AnimaDriver(FamilyDriver):
                       overhead_gb=2.5, calib_mp=1.0, act_gb_per_mp=2.0)
 
     def compile_blocks(self, dit, boundary="inside", blocks_to_swap=0):
-        """torch.compile the 28 blocks in place, after the LoRA has wrapped its Linears. Each block does its own
+        """torch.compile the blocks in place, after the LoRA has wrapped its Linears. Each block does its own
         gradient checkpoint, so the checkpoint compiles inside the graph. A real 1 MP run on a 5090 went 0.71 ->
         0.31 s/step with fused AdamW (peak 5.7 -> 6.1 GB)."""
         import logging

@@ -5,14 +5,17 @@ workbench engine as Studio (families/block_profile.py), with likeness and bleed 
 Usage: python -m fizgig.scripts.profile_run <job.json>
 The job: {family, lora, mode ("weights" | "quick" | "thorough"), prompt, class_prompt, baselines [3 paths], size,
 plan (the engine's load arguments, fizgig.web.studio.plan's), settings (Samples-tab preview settings or null),
-profiles_dir}. Progress leaves as "@@P {json}" lines, the end as "@@DONE {json}" (report, summary lines, the Studio
-hand-off) or "@@FAIL {json}".
+profiles_dir}. Progress leaves as "@@P {json}" lines, the end as "@@DONE {json}" (report, sidecar, summary lines)
+or "@@FAIL {json}".
 """
 import json
+import logging
 import os
 import sys
 import time
 import traceback
+
+import torch
 
 
 def out(tag, **d):
@@ -24,7 +27,7 @@ def _auto_swap():
     try:
         import torch
         if torch.cuda.is_available():
-            gb = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
+            gb = torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory / (1024 ** 3)
             return 0 if gb >= 15 else 12 if gb >= 10 else 16
     except Exception:
         pass
@@ -34,16 +37,17 @@ def _auto_swap():
 def _embedder(baselines):
     """(embed_path, embed_pil, label) on one face model: the largest face's embedding (the desktop's
     _ff_embed_cached / _repair_embed_pil). The look match is Image Prep's; with Auto it is decided from the subject
-    photos (ArcFace for a person, DINOv2 for a furry / anime character), the same for every render."""
+    photos (AdaFace for a person, DINOv2 for a furry / anime character), the same for every render."""
     from fizgig.face_utils import decide_look_match
     fe = decide_look_match(baselines).embedder()
     return fe.embed, fe.embed_image, fe.label
 
 
 def main(job_path):
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s", force=True)
     with open(job_path, encoding="utf-8") as f:
         job = json.load(f)
-    from fizgig.families.block_profile import (conditions, renders_needed, repair_settings, run_ablation, verdicts,
+    from fizgig.families.block_profile import (conditions, renders_needed, run_ablation, verdicts,
                                                weight_stats, write_report)
     from fizgig.families.registry import get as get_family
     desc = get_family(job["family"])
@@ -67,7 +71,7 @@ def main(job_path):
                 plan["preview_sampling"] = ck[1] if ck else None
             else:
                 plan["preview_sampling"] = None
-            if str(plan.get("blocks_to_swap", "")).lower().startswith("auto"):
+            if str(plan.get("blocks_to_swap", "")).lower().startswith("auto") and not (torch.version.hip and desc.key == "krea2"):
                 plan["blocks_to_swap"] = _auto_swap()
             out("P", text=f"Loading {desc.display_name}…")
             eng = desc.make_workbench_engine()
@@ -97,6 +101,7 @@ def main(job_path):
             per_block = mode == "thorough"
             log.append(f"{len(seeds)} seed(s), {size}x{size}: "
                        f"{renders_needed(eng, len(seeds), bool(class_prompt), per_block)} renders.")
+            logging.info(log[-1])
             out("P", text=log[-1])
             abl = run_ablation(eng, prompt=prompt, class_prompt=class_prompt, seeds=seeds, width=size, height=size,
                                embed=embed, baselines=base_embs, per_block=per_block, on_progress=prog)
@@ -112,7 +117,6 @@ def main(job_path):
     lines = log + [f"{desc.display_name} profile complete.",
                    f"Rank: {stats['max_rank']} in the file; 95% of the change fits in rank {stats['rank_for'][0.95]}, "
                    f"99% in rank {stats['rank_for'][0.99]}."]
-    studio = None
     if abl is not None:
         vd = verdicts(abl)
         alone = abl["alone"]["trigger"]
@@ -133,10 +137,7 @@ def main(job_path):
             if cls.get(w, {}).get("score") is not None:
                 parts.append(f"gives {100 * max(cls[w]['score'], 0):.0f}% of the bleed")
             lines.append(f"  {l}: {', '.join(parts)}. {vd[w][1]}.")
-        settings, notes = repair_settings(abl)
-        studio = {"family": desc.key, "lora": lora, "prompt": prompt, "class_prompt": class_prompt, "seed": seeds[0],
-                  "size": size, "blocks": {b: list(v) for b, v in settings.items()}, "notes": list(notes)}
-    out("DONE", report=html, sidecar=sidecar, lines=lines, studio=studio)
+    out("DONE", report=html, sidecar=sidecar, lines=lines)
 
 
 if __name__ == "__main__":

@@ -33,8 +33,10 @@ def families(kind="extract"):
 def info(desc, out_dir):
     groups = [{"label": g.label, "blocks": [{"id": b.id, "label": b.label} for b in g.blocks]}
               for g in desc.load_driver().block_map()] if desc.extract_presets else []
+    ids = desc.identity_blocks
     return {"family": desc.key, "presets": [{"name": n, "blocks": sorted(dict(b))} for n, b in desc.extract_presets],
-            "groups": groups, "out_dir": out_dir}
+            "groups": groups, "out_dir": out_dir,
+            "identity": f"{ids[0].replace('_', ' ')}-{ids[-1].rsplit('_', 1)[1]}" if ids else ""}
 
 
 def free_name(path):
@@ -146,7 +148,7 @@ def stop(kind):
 
 
 # ---- Extract ----------------------------------------------------------------------------------------------------
-def run(desc, source, output, rank, preset="", blocks=None):
+def run(desc, source, output, rank, preset="", blocks=None, identity=False):
     if not source or not os.path.isfile(source):
         raise ValueError("Choose a source LoRA (that file isn't there).")
     os.makedirs(os.path.dirname(output), exist_ok=True)
@@ -157,11 +159,13 @@ def run(desc, source, output, rank, preset="", blocks=None):
         cmd += ["--blocks", ",".join(blocks)]
     elif preset:
         cmd += ["--preset", preset]
+    if identity and desc.identity_blocks:
+        cmd.append("--identity")
     _start("extract", cmd, f"Extracting {os.path.basename(source)} at rank {rank} -> {output}", output)
     return output
 
 
-def run_finetune(base, tuned, out_dir, name, ranks):
+def run_finetune(base, tuned, out_dir, name, ranks, identity=False):
     """A full fine-tune as ordinary LoRAs: its difference from the base it started from, one file per rank from one
     SVD pass (scripts/extract_finetune.py, the old Checkpoint to LoRA app's job). Never over a file: each name carries
     the time."""
@@ -176,7 +180,7 @@ def run_finetune(base, tuned, out_dir, name, ranks):
     os.makedirs(out_dir, exist_ok=True)
     name = re.sub(r'[\\/:*?"<>|]+', "_", (name or "").strip()) or "extracted"
     cmd = [sys.executable, "-m", "fizgig.scripts.extract_finetune", "--base", base, "--tuned", tuned, "--out-dir", out_dir,
-           "--name", name, "--ranks", ",".join(map(str, ranks))]
+           "--name", name, "--ranks", ",".join(map(str, ranks))] + (["--identity"] if identity else [])
     _start("extract", cmd, f"Extracting {os.path.basename(tuned)} against {os.path.basename(base)} at rank "
                            f"{', '.join(map(str, ranks))} -> {out_dir}")
 
@@ -192,19 +196,62 @@ def profile_prefill(lora):
         md = {}
     trig = (md.get("modelspec.trigger_phrase") or md.get("ss_trigger_word") or "").strip()
     baselines = []
-    try:
-        sdir = os.path.join(os.path.dirname(lora), "sample")
-        with open(os.path.join(sdir, "likeness.json"), encoding="utf-8") as f:
-            lk = json.load(f)
-        with open(os.path.join(sdir, "dataset.json"), encoding="utf-8") as f:
-            ds = json.load(f).get("folder", "")
-        paths = [os.path.join(ds, b) for b in lk.get("baselines", [])]
-        if len(paths) == 3 and all(os.path.isfile(p) for p in paths):
-            baselines = paths
+    try:                                 # the photos remembered for the run's training folder (gallery_likeness)
+        import re
+        from fizgig.web import gallery_likeness, history
+        run = re.sub(r"-\d{6}$", "", os.path.splitext(os.path.basename(lora))[0])
+        ds = history.image_folder_of(run, os.path.dirname(lora))
+        if ds:
+            baselines = [os.path.join(ds, n) for n in gallery_likeness.dataset_pick(ds)]
     except (OSError, ValueError, AttributeError):
         pass
-    return {"prompt": f"{trig + ', ' if trig else ''}a portrait photo of a person, natural light",
-            "class_prompt": "a portrait photo of a person, natural light", "baselines": baselines}
+    prompt, class_prompt = _run_sample_prompt(lora, trig)
+    if not prompt:                       # no run on record (a downloaded LoRA): a portrait, as most profiled LoRAs are
+        prompt = f"{trig + ', ' if trig else ''}a portrait photo of a person, natural light"
+        class_prompt = "a portrait photo of a person, natural light"
+    return {"prompt": prompt, "class_prompt": class_prompt, "baselines": baselines}
+
+
+def _run_sample_prompt(lora, trig):
+    """(prompt, the same prompt without the trigger) from the run's first Samples prompt - what its owner set up to
+    look at this LoRA, a person or a style - or ("", "") when the run isn't in history or that prompt doesn't hold
+    the trigger (the untouched default prompt). A Fizgig LoRA Isolation run's prompts use joined
+    words (zwxemwoman) a bleed check can't strip, and Edit and Slider runs don't preview with these prompts, so
+    those keep the portrait."""
+    from fizgig.web import history
+    from fizgig.families import registry
+    from fizgig.families.form import _kind
+    name = re.sub(r"-\d{6}$", "", os.path.splitext(os.path.basename(lora))[0])       # an epoch file: its run's name
+    try:
+        run = next((r for r in history.runs() if history._same_run(r, name, os.path.dirname(lora))), None)
+    except Exception:
+        run = None
+    vals = (run or {}).get("values") or {}
+    if not run or vals.get("FAMILY_MULTI_PERSON"):
+        return "", ""
+    desc = registry.get(run.get("family") or "")
+    if desc and _kind(desc, vals) in ("edit", "slider"):
+        return "", ""
+    first = next((ln.strip() for ln in str(vals.get("SAMPLE_PROMPT") or "").splitlines() if ln.strip()), "")
+    from fizgig.families.sample_prompts import with_trigger
+    first = with_trigger(first, vals.get("CAPTION_TRIGGER_WORD"))    # {trigger}: as the run's previews read it (#455)
+    if not first:
+        return "", ""
+    words = [trig, str(vals.get("CAPTION_TRIGGER_WORD") or "").strip()]      # a phrase trigger: also each part
+    words += [w.strip() for w in trig.split(",") if w.strip()] if "," in trig else []
+    if run.get("image_folder"):                                      # the word the captions start with
+        try:
+            from fizgig.families.multi_person import caption_trigger
+            words.append(caption_trigger(run["image_folder"], vals.get("DATASET_CAPTION_EXT") or ".txt") or "")
+        except Exception:
+            pass
+    word = next((w for w in words if w and re.search(r"(?<!\w)" + re.escape(w) + r"(?!\w)", first, re.I)), "")
+    if not word:
+        return "", ""
+    bare = re.sub(r"(?<!\w)" + re.escape(word) + r"(?!\w)", "", first, flags=re.I)    # as sample_caption
+    bare = re.sub(r"\s+([,.])", r"\1", bare)
+    bare = re.sub(r"\s*,\s*(,\s*)*", ", ", bare).strip(" ,")            # the comma the trigger leaves behind
+    return first, bare
 
 
 def run_profile(job):

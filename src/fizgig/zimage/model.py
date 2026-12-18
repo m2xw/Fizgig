@@ -14,10 +14,13 @@ import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.nn.utils.rnn import pad_sequence
 from torch.utils.checkpoint import checkpoint
 
 from fizgig.modules.int8_attention import attend
+from fizgig.training import attn_probe
+
 
 ADALN_EMBED_DIM = 256
 SEQ_MULTI_OF = 32
@@ -49,7 +52,8 @@ class TimestepEmbedder(nn.Module):
 
     def forward(self, t):
         t_freq = self.timestep_embedding(t, self.frequency_embedding_size)
-        return self.mlp(t_freq.to(self.mlp[0].weight.dtype))
+        first = self.mlp[0]                   # a LoRA on it wraps the Linear (LoRALinear keeps it as .base)
+        return self.mlp(t_freq.to(getattr(first, "base", first).weight.dtype))
 
 
 class RMSNorm(nn.Module):
@@ -82,6 +86,9 @@ def apply_rotary_emb(x_in, freqs_cis):
 def _mask_or_none(mask):
     """None when every token is real (one item, or equal lengths): the attention then needs no mask."""
     return None if bool(mask.all()) else mask
+
+
+_MASKED_BACKENDS = [SDPBackend.CUDNN_ATTENTION, SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH]
 
 
 def _pad_len(n):
@@ -129,6 +136,8 @@ class ZImageAttention(nn.Module):
             k = self.norm_k(k)
         if freqs_cis is not None:
             q, k = apply_rotary_emb(q, freqs_cis), apply_rotary_emb(k, freqs_cis)
+        if attn_probe._ACTIVE is not None:      # training maps: the trigger word's attention (training/attn_probe.py)
+            attn_probe.see(q.transpose(1, 2), k.transpose(1, 2), attention_mask)
         dtype = q.dtype
         # (B, S) True = attend -> SDPA's boolean mask; None when nothing is padded (decided in the model's forward,
         # outside the compiled layers)
@@ -138,7 +147,12 @@ class ZImageAttention(nn.Module):
             mask = mask.to(q.dtype)
         q, k, v = q.transpose(1, 2), k.to(dtype).transpose(1, 2), v.transpose(1, 2)
         out = attend(q, k, v) if mask is None else None       # workbench renders: INT8 attention when switched on
-        if out is None:
+        if out is None and mask is not None:
+            # a batch's padded captions: PyTorch's default choice falls back to its memory-efficient kernel with a mask,
+            # and cuDNN takes one at almost no cost (#221, measured on MOSS-Image); a preference, falling back down the list
+            with sdpa_kernel(_MASKED_BACKENDS, set_priority=True):
+                out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
+        elif out is None:
             out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
         return self.to_out[0](out.transpose(1, 2).flatten(2, 3).to(dtype))
 
@@ -274,6 +288,12 @@ class ZImageTransformer2DModel(nn.Module):
         self.offloader = ModelOffloader("zimage", list(self.layers), n, num_blocks, supports_backward,
                                         torch.device(device))
 
+    def disable_block_swap(self):
+        if self.offloader is not None:
+            self.offloader.remove_hooks()
+        self.offloader = None
+        self.blocks_to_swap = 0
+
     def move_to_device_except_swap_blocks(self, device):
         """Everything to `device` except the swapped layers' weights (the model is assumed to be on CPU)."""
         layers = self.layers
@@ -352,15 +372,34 @@ class ZImageTransformer2DModel(nn.Module):
             img_out.append(torch.cat([image, image[-1:].repeat(ip, 1)]) if ip else image)
         return img_out, cap_out, img_size, img_pos, cap_pos, img_pad, cap_pad, travel
 
-    def forward(self, x, t, cap_feats, patch_size=2, f_patch_size=1, cap_weights=None):
+    def forward(self, x, t, cap_feats, patch_size=2, f_patch_size=1, cap_weights=None, token_keep=None):
         """x: list of latents (C, F, H, W); t: (B,) at 1 - sigma; cap_feats: list of (L, 2560); cap_weights: None, or
         per item None / (L,) prompt-travel token weights (see _travel_layout). -> list of (C, F, H, W), the model's
-        x0 - noise."""
+        x0 - noise.
+
+        token_keep (training, one picture; Background kept, families/thinning.py): a LongTensor of the picture's
+        patch-token indices (row-major over the patch grid) to run; the others are left out from the start (the noise
+        refiner too), each kept token with its own position. Returns those tokens' rows, (len(token_keep),
+        patch * patch * C) in patchify_and_embed's layout."""
         bsz = len(x)
         device = x[0].device
         adaln = self.t_embedder(t * self.t_scale)
         x, cap_feats, x_size, x_pos, cap_pos, x_pad, cap_pad, travel = self.patchify_and_embed(
             x, cap_feats, patch_size, f_patch_size, cap_weights)
+        if token_keep is not None:
+            if bsz != 1 or travel[0] is not None:
+                raise ValueError("token_keep is for one picture with a plain caption")
+            keep = token_keep.to(device)
+            real = int((~x_pad[0]).sum())                  # the picture's tokens, before its pad to a multiple of 32
+            img, pos = x[0][:real][keep], x_pos[0][:real][keep]
+            ip = (-len(img)) % SEQ_MULTI_OF
+            if ip:
+                img = torch.cat([img, img[-1:].repeat(ip, 1)])
+                pos = torch.cat([pos, self.create_coordinate_grid((1, 1, 1), (0, 0, 0), device).flatten(0, 2)
+                                 .repeat(ip, 1)])
+            x, x_pos = [img], [pos]
+            x_pad = [torch.cat([torch.zeros(len(keep), dtype=torch.bool, device=device),
+                                torch.ones(ip, dtype=torch.bool, device=device)])]
         travelling = any(tr is not None for tr in travel)
         x_lens = [len(a) for a in x]
         x = self.all_x_embedder[f"{patch_size}-{f_patch_size}"](torch.cat(x))
@@ -411,6 +450,8 @@ class ZImageTransformer2DModel(nn.Module):
         u_mask = _mask_or_none(u_mask)
         if travelling:
             u_mask = self._key_bias(travel, x_lens, cap_lens, u_mask, u.shape[1])
+        if attn_probe._ACTIVE is not None:      # the picture's real tokens (not its pad to 32), the caption after
+            attn_probe.layout((0, x_lens[0] - int(x_pad[0].sum())), x_lens[0], u.shape[1])
         layers = list(self.layers) if self.blocks_to_swap else None
         for index, layer in enumerate(self.layers):
             if self.blocks_to_swap:
@@ -419,6 +460,8 @@ class ZImageTransformer2DModel(nn.Module):
             if self.blocks_to_swap:
                 self.offloader.submit_move_blocks_forward(layers, index)
         u = self.all_final_layer[f"{patch_size}-{f_patch_size}"](u, adaln)
+        if token_keep is not None:
+            return u[0][:len(token_keep)]
         return self.unpatchify(list(u.unbind(0)), x_size, patch_size, f_patch_size)
 
 

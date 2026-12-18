@@ -1,5 +1,7 @@
 # Adding a model to Fizgig: the driver system
 
+> **Scope of a model pull request.** It changes your family's description, driver and model package, and adds one line to `registry.py`. Nothing else. If your model needs something from the shared layer, add it as an optional description field or driver method whose default leaves every other family exactly as it was. A fix or improvement to shared code (quantisation, block swap, the trainer, the web UI, the tools) goes in its own pull request, measured on the families it touches, even when your model is what found it. Fizgig is maintained by one person across every model it trains; that's only possible if adding one model can't change the others.
+
 Every model Fizgig trains — Klein 9B, Flux 3 Image Klein, MiniMax H3, Krea 2, Qwen Image 2.1, Z-Image Turbo, SDXL and Anima — runs through one shared layer in `src/fizgig/families/`. A model is added as a **family**, and a family is three pieces:
 
 | Piece | Where | What it holds |
@@ -19,7 +21,7 @@ You don't edit the GUI, the trainer or the tools. If your model needs something 
 
 ## Before you start: open a Discussion
 
-Adding a model (or fine-tuning for a model Fizgig already has) starts with a post in the repo's [New models & fine-tuning](https://github.com/shootthesound/Fizgig/discussions/new?category=new-models-fine-tuning) discussions, before any code: which model, where its weights and reference implementation live, and what you plan to support. Discussions are for that only; bugs, questions and feature requests go in [Issues](https://github.com/shootthesound/Fizgig/issues). It's a prerequisite for a model pull request. It lets us agree the scope, avoids two people building the same model, and gets you answers about the driver system early.
+Adding a model (or fine-tuning for a model Fizgig already has, or a captioner: see [Adding a captioner](../ADDING_A_CAPTIONER.md)) starts with a post in the repo's [New models & fine-tuning](https://github.com/shootthesound/Fizgig/discussions/new?category=new-models-fine-tuning) discussions, before any code: which model, where its weights and reference implementation live, and what you plan to support. Discussions are for that only; bugs, questions and feature requests go in [Issues](https://github.com/shootthesound/Fizgig/issues). It's a prerequisite for a model pull request. It lets us agree the scope, avoids two people building the same model, and gets you answers about the driver system early.
 
 ## The guides
 
@@ -80,7 +82,7 @@ Repair Studio and Royale share one engine (`WorkbenchEngine`):
 - **Load:** the same base-model load as training (forward only), `load_vae`, the LoRA over `lora_target_names`, and the preview speed LoRA if the family has one.
 - **Sliders:** one per block in `block_map(dit)`; `block_of(module)` maps each LoRA module to its slider.
 - **Prompts:** `load_text_encoder` → `encode_text` (or `encode_text_with_image` / `encode_text_with_references`, by the family's reference kind) → `unload_text_encoder`. Encodings are cached per prompt.
-- **Render:** `generate(dit, cond, w, h, steps=, seed=, cfg=, sigmas=, options=, noise=, on_step=)` → `decode(...)`. `on_step(done, total)` must be called before every step; it raises to cancel and drives Turbo Preview.
+- **Render:** `generate(dit, cond, w, h, steps=, seed=, cfg=, sigmas=, options=, noise=, on_step=)` → `decode(...)`. `on_step(done, total)` must be called before every step; it raises to cancel and drives Reuse unchanged blocks.
 - **Seed travel** blends two `initial_noise(seed, w, h)` starts. **Prompt travel** needs `pad_conditioning(conds)`; without it the family simply has no prompt travel.
 - **Save Repaired** bakes the live sliders into a new LoRA in your key format.
 
@@ -152,7 +154,8 @@ A model pull request adds the model: its description, driver and model package. 
   Even when they're off by default, they change shared code, the Training tab and the memory plans for every family. Open an issue so they can be designed once for all models. A family option (`FamilyOption`) is for something only that model has, like MiniMax H3's sound.
 - **Second environments, worker processes or dependency changes:** no side virtual environment, no subprocess running part of the model, and no change to Fizgig's pinned versions. Everything runs in the one install, so a model works offline, on pods and behind antivirus without anything new appearing on first use. If the reference needs a newer library than Fizgig pins, port the parts the model uses into its package, and check them against the library (MOSS-Image's Qwen3.5 text encoder is a text-only port, checked bit for bit against transformers 5.20).
 - **Changes to other families:** no new defaults, memory settings or presets for models other than yours.
-- **Tests:** `tests/` isn't tracked in the repo. Keep your checks locally, and describe what you measured in the pull request.
+- **Fixes to shared code**, even ones your model needed: quantisation storage (INT8, NF4, fp8), the block-swap offloader, the trainer loop and its logging, the web UI, the Profiler and the other tools. Each one changes every family, so it comes as its own issue and pull request, with what you measured on the families it touches. If your model can't work without it, say so in the model's Discussion and we'll sort out the order.
+- **Tests:** the public checks in `checks/` run on every pull request; run them before you open yours (`python -m pytest checks -q`), and add a check for anything new in the layer ([checks/README.md](../../checks/README.md)). Measurements that need a GPU or the model's files go in the pull request's description.
 
 Everything inside your own package is yours to shape: a loader for an unusual file, a memory-saving path for the text encoder, a preview checkpoint through the existing ability. If you're unsure which side something falls on, ask in the model's Discussion.
 
